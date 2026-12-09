@@ -78,11 +78,14 @@ jobs:
         env:
           CARROT_NATIVE_CPU: '0'
         run: python tools/signal_validation/run.py opendbc_repo/opendbc/car/hyundai/tests/test_pedal_interceptor.py
+      - name: Hyundai navigation stub burst receipts
+        run: python tools/signal_validation/run.py opendbc_repo/opendbc/car/hyundai/tests/test_navi_stub.py
       - name: CAN FD Kick ownership and stock handover regressions
         run: |
           python tools/signal_validation/run.py \
             openpilot/selfdrive/car/tests/test_hyundai_kick.py \
-            tools/jetlink/test_bluetooth_lane.py \
+            openpilot/selfdrive/car/tests/test_bluetooth_lane.py \
+            openpilot/selfdrive/car/tests/test_bluetooth_hold.py \
             tools/jetlink/test_blinker_boundary.py \
             tools/jetlink/test_boundary_recent_intent.py \
             tools/jetlink/test_manual_turn_indicator.py \
