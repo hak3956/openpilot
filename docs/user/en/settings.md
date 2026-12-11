@@ -120,12 +120,12 @@ Ignoring `x0.01`, `x0.001`, `cm`, `km/h`, or `%` can make a value appear one hun
 
 ## Settings map
 
-The current `carrot_settings.json` contains **234 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
+The current `carrot_settings.json` contains **232 parameters**. The driver-monitoring exception and `NNFF` are search only; the remaining entries appear in these menus:
 
 | Category | Count | Groups |
 |---|---:|---|
 | Driving control | 143 | Startup and auto, Tesla, buttons and presets, steering, speed and deceleration, Stock Navi (vNAVI), cruise and following gap |
-| ATC · Auto Turn | 16 | General ATC, Stock Navi ATC |
+| ATC · Auto Turn | 14 | General ATC, Stock Navi ATC |
 | Vehicle and hardware | 32 | Hyundai/Kia, CAN FD/HDA, radar, driver monitoring, vehicle assistance, device hardware |
 | Display | 34 | Information, path, brightness/on-road view, external HUD |
 | System | 9 | Recording/power, network/map, sound, software |
@@ -136,8 +136,8 @@ Open either card directly under **ATC · Auto Turn** at the top of the first set
 
 | Menu | Settings |
 |---|---|
-| General ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`, `AtcPreLaneChange`; `AutoTurnControlRightLaneChange` remains in the `AutoTurnControl` detail screen |
-| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange`, `VehicleNaviAtcPreLaneChange` |
+| General ATC | `AutoTurnControl`, `AutoTurnControlSpeedTurn`, `AutoTurnControlTurnEnd`, `AutoTurnMapChange`; `AutoTurnControlRightLaneChange` remains in the `AutoTurnControl` detail screen |
+| Stock Navi ATC | `VehicleNaviRouteDrive`, `VehicleNaviAtcSeparateSettings`, `VehicleNaviAtcMode`, `VehicleNaviAtcTurnSpeed`, `VehicleNaviAtcHighwaySpeed`, `UseHiPass`, `VehicleNaviAtcTurnEnd`, `VehicleNaviAtcMapChange`, `VehicleNaviAtcRightLaneChange` |
 
 With **ATC Settings Source** off, stock navigation follows General ATC values; with it on, dedicated stock-navigation values apply. Ordinary lane-change torque, delay, lane-line and BSD settings remain under **Driving → Steering → Lane Change**. See [ATC behavior and limits](lane-change.md).
 
@@ -240,7 +240,13 @@ Stock-navigation (`vNAVI`) deceleration settings live in the [Stock Navi (vNAVI)
 
 `AutoNaviSpeedCtrlMode` is `0` off, `1` fixed speed cameras, `2` cameras plus speed bumps, or `3` those events plus mobile-camera events.
 
+Stock and external navigation cameras and bumps use the configured deceleration rate and completion margin directly, without a fixed two-second lead or 80% rate scaling.
+
 `AutoNaviSpeedDecelRate` defaults to `120` (1.20 m/s²); a lower value begins slowing farther away. Updating the software does not change an existing saved value. `AutoNaviSpeedSafetyFactor` applies a percentage of the event limit as the target. Before tuning either value, confirm that the event type, limit, and remaining distance are being received correctly.
+
+Navigation route-turn speed previews lower limits over a fixed five-second distance while retaining the current curve limit. `MapTurnSpeedFactor` scales that speed; it does not set the lead time. Camera and bump calculations do not use this preview.
+
+Route geometry checks small isolated kinks against a wider section and plans braking from the remaining distance. Once a curve is behind the vehicle, its old limit is released so the existing controller can accelerate on the straight if no other constraint applies.
 
 `TrafficLightDetectMode` is `0` off, `1` stop detection, or `2` stop and go detection. This is model-based assistance; the driver must always verify the signal.
 
@@ -262,7 +268,7 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 
 `VehicleSpeedCameraControlMode=2` treats a new accelerator press after vehicle-received camera deceleration has actually begun as a request to ignore the current event. It keeps the highest speed reached while accelerating as the floor until the event ends; an accelerator held from before deceleration began does not start the override.
 
-`VehicleNaviRouteDrive` is the **vNAVI Route Driving** switch and defaults to off. It enables stock-navigation and CarPlay turn guidance for the route map and ATC. Camera, section-limit and speed-bump control follow their own settings. With `VehicleNaviAtcSeparateSettings` off, stock ATC reuses the Carrot navigation ATC settings (`AutoTurnControl*`, `AtcPreLaneChange`); with it on, the dedicated `VehicleNaviAtc*` settings apply. `VehicleNaviAtcHighwaySpeed` sets the ATC turn/fork target on confirmed motorways and expressways (`0` keeps adaptive speed). `UseHiPass` defaults to off; enabling it disables forced ATC deceleration at tollgates (`TG`) so speed is left to lead following, curve control, and the driver. `AtcPreLaneChange` / `VehicleNaviAtcPreLaneChange` performs automatic pre-lane moves within 2 km of motorway forks and enables automatic left ATC lane changes on surface roads under the usual lane-change safety gates.
+`VehicleNaviRouteDrive` is the **vNAVI Route Driving** switch and defaults to off. It enables stock-navigation and CarPlay turn guidance for the route map and ATC. Camera, section-limit and speed-bump control follow their own settings. With `VehicleNaviAtcSeparateSettings` off, stock ATC reuses the Carrot navigation ATC settings (`AutoTurnControl*`); with it on, the dedicated `VehicleNaviAtc*` settings apply. `VehicleNaviAtcHighwaySpeed` sets the ATC turn/fork target on confirmed motorways and expressways (`0` keeps adaptive speed). `UseHiPass` defaults to off; enabling it disables forced ATC deceleration at tollgates (`TG`) so speed is left to lead following, curve control, and the driver.
 
 ### Cruise and following gap — 30 settings overall, 27 on Hyundai/Kia/Genesis
 
@@ -332,7 +338,9 @@ Manual lane-change detection retains an established approach when valid width re
 
 Settings > Vehicle & Hardware > Indicator Control contains Automatic Indication, Output Device and Lever Behavior. Automatic Indication contains `AutoBlinkerControl`, `ManualLaneChangeIndicator`, `ManualTurnIndicator`, `ModelDesireIndicator` and `ModelPathIndicator`. Output Device contains `CanfdBlinkerKick` and `CanfdBlinkerKickMode`. Lever Behavior contains `BlinkerLatchedTurn` and `LaneChangeLeverWait`.
 
-**Panda/SPAS Indicator Output** (`CanfdBlinkerKick`) transmits requests from the common indication policy through Panda. It supports camera-SCC CAN-FD with ECAN SPAS 0x165 (24 bytes), 0x16A (32 bytes) and stalk 0x3C1 (8 bytes), without a model-name restriction. Manual lane changes, manual turns, model observations, navigation turns and voice lane changes use the existing common settings for starting, holding and ending indication. Physical lever input and stale inputs stop transmission. An ended request requires a new request to restart.
+**Panda/SPAS Indicator Output** (`CanfdBlinkerKick`) transmits requests from the common indication policy through Panda. It supports camera-SCC CAN-FD with ECAN SPAS 0x165 (24 bytes), 0x16A (32 bytes) and stalk 0x3C1 or 0x417 (8 bytes each), without a model-name restriction. Manual lane changes, manual turns, model observations, navigation turns and voice lane changes use the existing common settings for starting, holding and ending indication. Physical lever input and stale inputs stop transmission. An ended request requires a new request to restart.
+
+Panda/SPAS also supports the ECAN 0x417 (8-byte) lever input identified in Carnival logs. It selects one observed lever protocol at startup, preferring 0x3C1 when both are present. The selected input must have a valid checksum, fresh reception and an established neutral state; lamp status 0x413 is not a substitute for driver input. Restart after updating and verify physical indication on the vehicle.
 
 `CanfdBlinkerKickMode` is a choice, not an on/off switch: ECU reply required (0), or Allow piggyback (1) when the ECU does not reply. Enabling applies on the next onroad start and requires updated Panda firmware. Disabling applies immediately. Enabling Kick suspends USB2CAN/BT2CAN output and waits for outstanding commands and exclusive ownership. The legacy SPAS output and parked-test menus are removed. A legacy-only selection does not automatically enable Panda/SPAS or fall back to USB2CAN/BT2CAN. On a supported vehicle, explicitly enable Panda/SPAS Indicator Output and restart to clear the retired selection. Existing Panda/SPAS output and send-mode values are retained.
 
@@ -609,4 +617,4 @@ After confirmed turn entry, the TBT indicator ends its hold as the wheel returns
 
 The ATC right lane-change distance uses 0m for off and 50m steps up to 500m. The former ON setting migrates to 250m at restart.
 
-Both new pre-lane switches default to OFF. City turn preparation additionally needs lane-position data currently verified for EV4. See [lane preparation](lane-change.md#stock-navigation-routes-and-automatic-lane-preparation) for common CAN-FD reception and automatic admission limits.
+See [stock navigation routes and ATC](lane-change.md#stock-navigation-routes-and-atc) for common CAN-FD reception and ATC scope.

@@ -121,11 +121,8 @@ ATC_TURN_SHARP_DEG = 70.0
 MAP_RAMP_STATUS_MAX_AGE_S = 2.0
 MAP_RAMP_READ_INTERVAL_S = 0.2
 MAP_RAMP_HOLD_M = 150.0  # keep the last fresh curves through short map gaps (not long enough to brake for a skipped exit)
-# Camera & speed-bump longitudinal tracking compensation:
-# Account for actuator delay, MPC ramp-up, and target-approach tail settling so deceleration
-# actually completes at the configured CtrlEnd / BumpTime margin rather than right at the obstacle.
-OBSTACLE_DECEL_LEAD_SEC = 2.0
-OBSTACLE_DECEL_EFF_SCALE = 0.80
+# Separate existing lead for a confirmed exit taper; not a camera/bump margin.
+RAMP_TAPER_LEAD_SEC = 2.0
 BUMP_GAS_FLOOR_RESUME_MAX_KPH = 60.0
 # Hold an imminent stock speed bump briefly by wheel distance when CAN 0x093 drops out mid-approach
 # (e.g. 3c8 s23: 58.1 m -> 0 m -> 39.0 m for 1.04 s). Cleared immediately on gas/brake/turn/cancel.
@@ -1722,7 +1719,7 @@ class CarrotServ:
           self._atc_confirmed_exit_taper(sm["carState"], x_turn_info, x_dist_to_turn)):
         # The TBT point is after the exit lane opens. Allow for the speed
         # controller's response time on the confirmed approach to the taper.
-        approach_dist -= max(0.0, v_ego_kph / 3.6) * OBSTACLE_DECEL_LEAD_SEC
+        approach_dist -= max(0.0, v_ego_kph / 3.6) * RAMP_TAPER_LEAD_SEC
       atc_desired = min(atc_desired, self.calculate_current_speed(approach_dist, atc_speed, safe_sec, decel))
 
 
@@ -1772,6 +1769,7 @@ class CarrotServ:
   def _apply_vehicle_navi_tbt(self, CS, delta_dist=0.0):
     self.vehicle_navi_guidance = None
     if (not getattr(self, "vehicleNaviRouteDrive", False) or self.external_navigation_active
+        or getattr(self, "mapbox_nav_active", False)
         or self.xTurnInfo >= 0 or getattr(self, "nGoPosDist", 0) > 0 or CS is None):
       self.vehicle_navi_tbt_hold = None
       self.vehicle_navi_tbt_display_type = 0
@@ -1844,6 +1842,7 @@ class CarrotServ:
         self.vehicle_navi_guidance = ("roundabout", modifier, turn_dist, labels.get(self.lang, labels["en"]))
 
   def update_nav_instruction(self, sm):
+    self.mapbox_nav_active = False
     if self._external_route_connected():
       return
     # Mapbox has no next-TBT field here. Never retain an old external turn, or
@@ -1853,6 +1852,7 @@ class CarrotServ:
     self.nGoPosDist = self.nGoPosTime = 0
     self.szTBTMainText = ""
     if sm.alive['navInstruction'] and sm.valid['navInstruction']:
+      self.mapbox_nav_active = True
       msg_nav = sm['navInstruction']
 
       self.nGoPosDist = int(msg_nav.distanceRemaining)
@@ -1995,32 +1995,32 @@ class CarrotServ:
     vehicle_school_zone_speed = 250
     vehicle_section_zone_speed = 250
     ### 과속카메라, 사고방지턱
-    approach_lead_m = max(0.0, v_ego * OBSTACLE_DECEL_LEAD_SEC)
-    effective_decel = self.autoNaviSpeedDecelRate * OBSTACLE_DECEL_EFF_SCALE
+    # Use the configured rate and completion margin directly. Fixed extra lead
+    # and rate scaling change existing camera/bump settings on every platform.
     legacy_sdi_active = (self.external_navigation_active and
                          self.xSpdLimit > 0 and (self.xSpdDist > 0 or self.xSpdType in [100, 101]) and
                          self.active_carrot > 0 and
                          (self.xSpdType != 22 or self._speed_bump_control_active(self.xSpdDist)))
     if legacy_sdi_active:
       safe_sec = self.autoNaviSpeedBumpTime if self.xSpdType == 22 else self.autoNaviSpeedCtrlEnd
-      sdi_speed = min(sdi_speed, self.calculate_current_speed(self.xSpdDist - approach_lead_m,
-                                                              self.xSpdLimit, safe_sec, effective_decel))
+      sdi_speed = min(sdi_speed, self.calculate_current_speed(self.xSpdDist,
+                                                            self.xSpdLimit, safe_sec, self.autoNaviSpeedDecelRate))
       self.active_carrot = 5 if self.xSpdType == 22 else 3
       if self.xSpdType == 4 or (self.xSpdType in [100, 101] and self.xSpdDist <= 0):
         sdi_speed = self.xSpdLimit
         self.active_carrot = 4
     if vehicle_speed_camera_active:
-      vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance - approach_lead_m,
+      vehicle_camera_speed = self.calculate_current_speed(CS.speedLimitDistance,
                                                           CS.speedLimit * self.autoNaviSpeedSafetyFactor,
                                                           self.autoNaviSpeedCtrlEnd,
-                                                          effective_decel)
+                                                          self.autoNaviSpeedDecelRate)
       #self.active_carrot = 6
 
     if vehicle_bump_active:
-      vehicle_bump_speed = self.calculate_current_speed(vehicle_bump_dist - approach_lead_m,
+      vehicle_bump_speed = self.calculate_current_speed(vehicle_bump_dist,
                                                         self.autoNaviSpeedBumpSpeed,
                                                         self.autoNaviSpeedBumpTime,
-                                                        effective_decel)
+                                                        self.autoNaviSpeedDecelRate)
       self.active_carrot = 5
 
     self._update_map_ramp_curves(CS, v_ego)
