@@ -1,5 +1,28 @@
 # Repository memory
 
+- 2026-12-12 evening: Owner reports late route braking in three uploaded segments
+  and authorizes fix/commit/push. All use afc25184a. First turn has route58.7->48.8
+  while a released-pedal gas floor holds65; route overrides now last only while
+  accelerator is held. Other source policies remain. Second compact turn is
+  flattened by80m support; add centred40m circumcircle with30..45deg chord-angle
+  fade and real endpoint support. Keep gentle-kink treatment, spatial2s-bounded
+  response, factor/floor, passed-bend release and camera/bump/CAN calculations.
+  Same-input replay changes right-turn TBT13m46.7->26.5kph; not road validation.
+  Five reproductions fail before fix;682 related desktop checks and25 Wiki tests
+  pass. Preserve vehicle SPI experiments; this turn requests push, not deployment.
+  Private evidence: new-chat/work/route-late-20261212.
+
+- 2026-12-12: Owner replaces fixed5s route lookahead with speed-gap-dependent
+  response and requests commit/push to carrot-wip. Centre 80m curvature estimates
+  at their middle support point; use original future heading changes to release
+  passed bends. Trimmed first40m retain conservative one-sided estimates. Apply
+  MapTurnSpeedFactor/floor to physical targets before approach planning. Invert
+  d=(u²-target²)/(2a)+u*T, T=clip((vEgo-target)/a,0,2s), lower-bound by target;
+  use every intervening constraint. No camera/bump/CAN policy or MPC changes.
+  Recorded-input replay is not a prediction of changed driving or road validation.
+  Preserve the existing SPI vehicle experiments; no vehicle deployment requested
+  in this turn. Private evidence: new-chat/work/route-speed-20261212.
+
 - 2026-12-11: Owner explicitly approves PR622 removal of freeway/city pre-lane
   preparation and automatic left ATC admission, including both settings. Keep
   manual/assistant lane changes, right ATC dashed admission, recent-solid hold,
