@@ -343,11 +343,15 @@ def test_parallax_motion_and_compact_response(monkeypatch, compressed):
     px.add_sensors(packed[-px.MOTION:], strips, None)
     result = client.infer(image, packed, i, reset=(i in (0, 31)), want_state=True)
     np.testing.assert_array_equal(loaded.policy.runner.context.strips[i], strips)
-    assert result.shape == (2070,) and (result[:px.PREFIX] == .125).all()
+    assert result.shape == (2214,) and (result[:px.PREFIX] == .125).all()
     assert client.last_state == {'temperature': 42}
     assert (client.last_request_bytes < spec.infer_req_nbytes) == client._lz4
     assert loaded.policy.runner.context.rhd
     assert result[px.PREFIX] == (2 if i == 30 else 0)
+    if i == 30:
+      assert np.all(np.diff(result[px.ACTION_END:px.ACTION_END + 5]) > 0)
+    else:
+      assert not result[px.ACTION_END:].any()
   session._parallax_negotiated = False
   with pytest.raises(LinkError, match='BAD_SHAPE'):
     client.infer(image, packed, 32)
@@ -357,10 +361,12 @@ def test_parallax_motion_and_compact_response(monkeypatch, compressed):
     client.infer(image, packed, 33)
 
 
-def test_v3102_peer_cannot_negotiate_side_input():
+@pytest.mark.parametrize('old_capability', ['carrot_parallax_v3102', 'carrot_parallax_v3104', 'carrot_parallax_v402', 'carrot_parallax_v404',
+                                                 'carrot_parallax_v407', 'carrot_springbock_noo_v8_px407_3'])
+def test_older_parallax_peer_cannot_negotiate_v407(old_capability):
   from jetlink import parallax_wire as px
 
   _, session, _, _ = pair()
-  legacy = json.dumps({'client': {'carrot_parallax_v3102': px.SPEC_SHA}}).encode()
+  legacy = json.dumps({'client': {old_capability: px.SPEC_SHA}}).encode()
   session._greet(Message(P.Msg.HELLO_REQ, 1, 0, memoryview(legacy)))
   assert not session._parallax_negotiated

@@ -4,8 +4,8 @@ from types import SimpleNamespace as NS
 import pytest
 
 from openpilot.cereal import car, log
-from openpilot.selfdrive.car.parallax_auto import ParallaxAuto
-from openpilot.selfdrive.controls.lib.carrot_cruise import candidate
+from openpilot.selfdrive.car.parallax_auto import CROSSING, CURVE, OFF, READY, SECTION, STOPPED_LEAD, ParallaxAuto
+from openpilot.selfdrive.controls.lib.carrot_cruise import candidate, longitudinal_targets, uses_steering
 from openpilot.selfdrive.modeld.parallax import policy
 
 
@@ -18,11 +18,12 @@ class Scene(dict):
                      longitudinalPlan=log.LongitudinalPlan(trafficState=0, xState=1),
                      carrotMan=NS(externalRouteActive=True, vehicleNaviAtcActive=False,
                                   atcType='turn left', xTurnInfo=1, xDistToTurn=200),
-                     modelV2=log.ModelDataV2(), controlsState=NS(curvature=0.), liveCalibration=None)
+                     radarState=log.RadarState(), modelV2=log.ModelDataV2(), controlsState=NS(curvature=0.), liveCalibration=None)
     self.valid = dict.fromkeys(self, True)
     self.alive = dict(self.valid)
     self.seen = dict(self.valid)
     self.auto = ParallaxAuto()
+    self.auto.toggle_pause()
     self.now = 10.
 
   def step(self, stale=None):
@@ -30,7 +31,7 @@ class Scene(dict):
     self.logMonoTime = {key: int((self.now - (1 if key == stale else 0)) * 1e9) for key in self}
     self.recv_time = dict.fromkeys(self, self.now)
     cs = self['carState']
-    cs.parallaxAutoState = self.auto.update(cs, self, self.now)
+    cs.parallaxAutoState = self.auto.update(cs, self, self.now, curves=True)
     assert cs.activateCruise == cs.carrotCruise == 0
     return cs.parallaxAutoState
 
@@ -264,3 +265,169 @@ def test_automatic_candidate_requires_live_request_and_matching_mode(monkeypatch
   assert not sm.step()
   assert candidate(sm, cs, True, sm.now, params) is None
   assert not policy.eligible(3, sm, meta, meta, True, sm.now)
+
+
+def test_boot_off_then_ready_only_on_lfa():
+  sm = Scene()
+  sm.auto = ParallaxAuto()
+  cs = sm['carState']
+  sm['carrotMan'].xDistToTurn = 30
+  for _ in range(20):
+    assert sm.step() == OFF
+  sm.auto.toggle_pause()
+  sm['carControl'].enabled = False
+  assert sm.auto.state(cs, sm, sm.now, True) == READY
+  assert not cs.carrotCruise and not cs.activateCruise
+  sm['carControl'].enabled = True
+  sm.enter()
+  sm.auto.toggle_pause()
+  assert sm.step() == OFF
+  sm.auto.toggle_pause()
+  sm['carrotMan'].xDistToTurn = 500
+  sm.step()
+  assert sm.auto.state(cs, sm, sm.now, True) == READY
+
+
+def departed(red=True, confirmed=True):
+  sm = Scene()
+  p, cs = sm['longitudinalPlan'], sm['carState']
+  cs.vEgo, cs.standstill = -.00001, True
+  p.trafficState, p.xState, p.shouldStop = 1, 5, True
+  p.signalObservationColor, p.signalAssistAction = (1, 1) if red else (0, 0)
+  sm.enter()
+  p.trafficState, p.xState = 2, 2
+  p.signalObservationColor, p.signalAssistAction = 2, 3 if confirmed else 0
+  assert not sm.step()
+  p.shouldStop = False
+  for _ in range(12):
+    assert not sm.step()
+  cs.standstill, cs.vEgo = False, 1.
+  assert not sm.step()
+  p.signalAssistAction = 0
+  cs.vEgo = 6.
+  return sm
+
+
+@pytest.mark.parametrize('red,confirmed', [(False, False), (False, True), (True, False)])
+def test_green_or_motion_alone_never_select_crossing(red, confirmed):
+  sm = departed(red, confirmed)
+  assert not any(sm.step() for _ in range(50))
+
+
+@pytest.mark.parametrize('speed,angle,expected', [(6., 0., 35 / 6 + .5), (2., 0., 9.), (12., 17., 65 / 12)])
+def test_crossing_bounds_and_no_reentry(speed, angle, expected):
+  sm = departed()
+  sm['carState'].vEgo, sm['carState'].steeringAngleDeg = speed, angle
+  start = sm.now + .05
+  for _ in range(6):
+    sm.step()
+  assert sm.step() == CROSSING
+  for _ in range(190):
+    if not sm.step():
+      break
+  assert expected - .01 <= sm.now - start < expected + .11
+  assert not any(sm.step() for _ in range(10))
+
+
+@pytest.mark.parametrize('block', ['gasPressed', 'brakePressed', 'leftBlinker', 'steeringPressed', 'softHoldActive',
+                                    'latActive', 'fcw', 'hasLead', 'shouldStop', 'signalDetectionSuspended',
+                                    'signalAssistAction', 'radarState', 'livePose', 'modelV2', 'lfa', 'gap'])
+def test_crossing_exit(block):
+  sm = departed()
+  for _ in range(6):
+    sm.step()
+  assert sm.step() == CROSSING
+  if block == 'gap':
+    sm.now += .3
+  elif block == 'lfa':
+    sm.auto.toggle_pause()
+  elif block == 'latActive':
+    sm['carControl'].latActive = False
+  elif block in ('fcw', 'hasLead', 'shouldStop', 'signalDetectionSuspended', 'signalAssistAction'):
+    setattr(sm['longitudinalPlan'], block, 1 if block == 'signalAssistAction' else True)
+  elif block not in sm:
+    setattr(sm['carState'], block, 1 if block == 'softHoldActive' else True)
+  assert sm.step(block) != CROSSING
+  assert sm.step() != CROSSING
+
+
+def approach(stationary=False):
+  sm = Scene()
+  sm['modelV2'].velocity = {'t': [0., 2., 4., 6.], 'x': [15., 14., 13., 11.]}
+  sm['carrotMan'].vTurnSpeed = -50
+  if stationary:
+    sm['radarState'].leadOne = {'status': True, 'radar': True, 'vLead': .2, 'vRel': -14.8,
+                                'radarTrackId': 42, 'dRel': 70.}
+  return sm
+
+
+@pytest.mark.parametrize('stationary', [True, False])
+def test_braking_requires_sustained_forecast_and_confirmation(stationary):
+  sm = approach(stationary)
+  assert not any(sm.step() for _ in range(10))
+  sm.step()
+  assert sm.step() == (STOPPED_LEAD if stationary else CURVE)
+  if stationary:
+    sm['radarState'].leadOne.radarTrackId = 43
+  else:
+    sm['carrotMan'].vTurnSpeed = 250
+  assert not sm.step()
+  assert not sm.step('modelV2')
+
+
+@pytest.mark.parametrize('block', ['speed', 'far', 'radar', 'stale', 'mixed', 'nan', 'time', 'missing', 'moving', 'blinker'])
+def test_approach_bad_inputs(block):
+  sm = approach(True)
+  lead, v = sm['radarState'].leadOne, sm['modelV2'].velocity
+  if block == 'speed':
+    v.x = [15.] * 4
+  elif block == 'far':
+    lead.dRel = 81.
+  elif block == 'radar':
+    lead.radar = False
+  elif block == 'mixed':
+    sm['longitudinalPlan'].signalObservationColor = 3
+  elif block == 'nan':
+    v.x[2] = math.nan
+  elif block == 'time':
+    v.t[2] = 2.
+  elif block == 'missing':
+    v.t = []
+  elif block == 'moving':
+    lead.vLead = 5.
+  elif block == 'blinker':
+    sm['carState'].leftBlinker = True
+  assert not any(sm.step('radarState' if block == 'stale' else None) for _ in range(22))
+
+
+@pytest.mark.parametrize('section', [SECTION, CROSSING, CURVE, STOPPED_LEAD, READY, OFF])
+def test_selected_axes_and_late_replies(monkeypatch, section):
+  sm = Scene()
+  sm.step()
+  cs, model = sm['carState'], sm['modelV2']
+  cs.parallaxAutoState = section
+  ts = int((sm.now - .05) * 1e9)
+  model.timestampEof = ts
+  meta = NS(frame_id=42, timestamp_eof=ts, timestamp_sof=ts)
+  monkeypatch.setattr(policy, 'time', NS(monotonic=lambda: sm.now))
+  wire = policy.request(3, sm, meta, meta, True, sm.now)[0]
+  steer = section in (SECTION, CROSSING)
+  assert wire == (2 if steer else 0 if section in (READY, OFF) else 1)
+  policy.publish({'_parallax': (1 if wire == 2 else 2, -.6, 0., 0)}, model.action, 3, sm, meta, meta, True, sm.now)
+  assert model.action.parallaxMode == 0
+  policy.publish({'_parallax': (wire, -.6, .002 if steer else 0., 1)}, model.action, 3, sm, meta, meta, True, sm.now)
+  params = NS(get_int=lambda _: 3)
+  action = candidate(sm, cs, True, sm.now, params)
+  if not wire:
+    assert action is None
+    return
+  assert action.parallaxSection == section
+  assert uses_steering(action) == steer
+  assert action.parallaxShouldStop == steer
+  if not steer:
+    assert longitudinal_targets(action, 15., -.2, 14., False) == (-.2, 14., False)
+    sm['longitudinalPlan'].aTarget = -1.
+    assert candidate(sm, cs, True, sm.now, params) is None
+    sm['longitudinalPlan'].aTarget = 0.
+  cs.parallaxAutoState = SECTION if section != SECTION else CURVE
+  assert candidate(sm, cs, True, sm.now, params) is None
