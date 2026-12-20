@@ -4,6 +4,10 @@
 
 ## 2026년 12월 21일
 
+### Jetson Parallax V4.1.3 철회
+
+[공식 브랜치](https://github.com/commaai/openpilot/commit/b5a30116eb9f16a2bba5f0a3b89505f2e3b8ac24)에서 Model Y의 정차 전 제동 지연과 조향 성능 저하를 보고해 일반 Springbock과 NOO v8 모두 V4.1.2로 복귀했습니다. V4.1.3의 경적 예측 표시는 중단되며 저장한 설정은 유지됩니다. 두 버전은 호환되지 않습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 주의 사항](docs/user/ko/cruise-gap.md)을 확인하세요.
+
 ### Jetson Parallax V4.1.2
 
 일반 Springbock과 NOO v8에 [Parallax V4.1.2](docs/user/ko/cruise-gap.md)를 적용했습니다. 운전자 개입 사례를 추가하고 학습 자료의 측면 영상 밝기와 방향지시등 입력을 보정했습니다. 교차 차량이 오면 오래 기다리거나 출발할 때 과하게 조향할 수 있습니다. [모델 변경 창](docs/user/ko/carrot-web.md)에서 주의 사항을 확인하세요. 기존 설정은 유지됩니다. 주차 후 콤마와 Jetson을 함께 업데이트하고 재시작하세요.
