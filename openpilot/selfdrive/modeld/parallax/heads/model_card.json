@@ -1,0 +1,17 @@
+{
+  "name": "V4.1.2",
+  "id": "c73bd77221d7",
+  "date": "2026-12-20",
+  "summary": "More takeovers and fixed training inputs. No new skill: expect V4.1.1's driving.",
+  "sections": [
+    {
+      "title": "watch for",
+      "items": [
+        "Waits long when cross cars come",
+        "Blinker lane moves rarely start",
+        "Too much wheel from a stop",
+        "Tell me: stops, gaps, lag alerts"
+      ]
+    }
+  ]
+}

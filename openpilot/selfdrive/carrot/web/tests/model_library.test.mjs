@@ -1,5 +1,6 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { renderLibrary } from '../src/features/tools/model_library.js';
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.events = {}; }
@@ -171,4 +172,25 @@ test('warn before switching to v8, restore on cancel and mark the saved model', 
   assert.deepEqual(calls, [{ action: 'select', model: model.id }]);
   assert.match(root.querySelector('strong').textContent, /⚠ Caution/);
   assert.ok(editor.children.some(e => e.textContent?.includes('Experimental Jetson')));
+  assertModelCard(editor);
+});
+
+function assertModelCard(editor) {
+  const metadata = JSON.parse(readFileSync(new URL('../../../modeld/parallax/heads/model_card.json', import.meta.url), 'utf8'));
+  const card = editor.querySelector('details');
+  assert.ok(card.querySelector('summary').textContent.includes(metadata.name + ' · ' + metadata.id));
+  assert.deepEqual(metadata.sections.map(section => section.title), ['watch for']);
+  assert.equal(card.children.length, 2);
+  assert.match(card.children[1].textContent, /driver takeovers/);
+  assert.ok(editor.children.some(e => e.textContent?.includes('cross traffic')));
+}
+
+test('show the card for standard Springbock only inside the model editor and clear it after switching', () => {
+  const { root, editor } = setupDocument();
+  const models = [...data.models, { id: 'springbock', name: 'Springbock', noo: false }];
+  renderLibrary({ ...data, models, selected: 'springbock' });
+  assertModelCard(editor);
+  assert.equal(root.querySelector('details'), undefined);
+  renderLibrary({ ...data, models });
+  assert.equal(editor.querySelector('details'), undefined);
 });
