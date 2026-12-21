@@ -47,7 +47,90 @@ def warm_parent_qcom(width, height, inputs):
   return frames
 
 
+class WarpDispatch:
+  """Reuse the static TinyJit input binding, never a frame or a transform value."""
+  def __init__(self, jit):
+    from tinygrad.helpers import JIT
+    self.jit = jit
+    self.bindings = {}
+    self.capture = getattr(jit, 'captured', None) if JIT else None
+    if self.capture is not None and (self.capture.expected_names != ['big_frame', 'big_tfm', 'frame', 'tfm']
+                                     or any(variables for _, variables, _, _ in self.capture.expected_input_info)):
+      self.capture = None
+
+  def __call__(self, inputs, frames):
+    from tinygrad.helpers import JIT
+    jit = self.jit
+    if (self.capture is None or jit.captured is not self.capture or not JIT or jit.cnt < 2
+        or len(inputs) != 2 or len(frames) != 2):
+      return jit(**inputs, **frames)
+    # The camera ring and the two NPY matrix tensors have stable identities.
+    # Let TinyJit check names, views, types, devices and aliases on each miss.
+    key = (frames['big_frame'].uop, inputs['big_tfm'].uop, frames['frame'].uop, inputs['tfm'].uop)
+    binding = self.bindings.get(key)
+    if binding is not None and all(u.realized is not None for u in binding):
+      result = self.capture(binding, {})
+      jit.cnt += 1
+      return result
+    result = jit(**inputs, **frames)
+    bases = [u.base for u in key]
+    if len(set(bases)) == 4 and all(u.realized is not None for u in bases):
+      if len(self.bindings) >= 64:
+        self.bindings.clear()
+      self.bindings[key] = bases
+    return result
+
+
+def _cache_warp_output(jit):
+  """Replace only the dedicated, fully overwritten result before the first dispatch."""
+  from tinygrad import Device
+  from tinygrad.device import BufferSpec
+  from tinygrad.runtime.ops_qcom import kgsl, flag
+  capture = jit.captured
+  ret = capture.ret
+  uop = ret.uop.base
+  buf = uop.buffer
+  if (buf.device != 'QCOM' or buf._base is not None or buf.allocated_views or buf.options is not None or
+      buf.nbytes != 393216 or tuple(ret.shape) != (2, 6, 128, 256) or uop not in capture._written_uops):
+    return None
+  dev = Device['QCOM']
+  try:
+    obj = dev._gpu_alloc(buf.nbytes, flags=flag('KGSL_CACHEMODE', kgsl.KGSL_CACHEMODE_WRITEBACK))
+  except OSError:
+    return None
+  alloc = obj.meta[0]
+  try:
+    if alloc.flags & kgsl.KGSL_CACHEMODE_MASK != flag('KGSL_CACHEMODE', kgsl.KGSL_CACHEMODE_WRITEBACK):
+      raise ValueError('QCOM output cache mode unavailable')
+    kgsl.IOCTL_KGSL_GPUMEM_SYNC_CACHE(dev.fd, id=alloc.id, op=kgsl.KGSL_GPUMEM_CACHE_FLUSH)
+  except Exception:
+    dev._gpu_free(obj)
+    return None
+  if buf.is_initialized():
+    buf.deallocate()
+  buf.options = BufferSpec(nolru=True)
+  buf.allocate(opaque=obj)
+  return buf
+
+
+def _invalidate_output(result, binding):
+  from tinygrad.runtime.ops_qcom import kgsl
+  from tinygrad.engine.realize import capturing
+  buf, uop = binding
+  dev = buf.allocator.dev
+  # The GPU always writes this entire dedicated result. The CPU only reads it.
+  # Invalidate after completion on *each* frame, including fallback copies.
+  dev.synchronize()
+  if capturing or result.uop is not uop or uop.base.buffer is not buf:
+    raise ValueError('Jetlink output allocation changed')
+  kgsl.IOCTL_KGSL_GPUMEM_SYNC_CACHE(dev.fd, id=buf._buf.meta[0].id, op=kgsl.KGSL_GPUMEM_CACHE_INV)
+  return buf
+
+
 class Warp:
+  dispatch = None
+  cached_output = None
+
   def __init__(self, width, height, prepared=None, input_buffers=None):
     started, cpu_started = time.monotonic(), time.thread_time()
     from tinygrad import Device
@@ -67,6 +150,8 @@ class Warp:
       if value['identity'] != (width, height, self.size, SPEC.sha256):
         raise ValueError('prepared Jetlink warp contract mismatch')
       self.run_warp = value['warp']
+      if input_buffers is not None and px.V8:
+        self.dispatch = WarpDispatch(self.run_warp)
       self.init_timings = (inputs_ready - started, time.monotonic() - inputs_ready, time.thread_time() - cpu_started)
       return
     from tinygrad import Tensor, TinyJit
@@ -86,9 +171,14 @@ class Warp:
     # A different process validated the pixels. Exercise this restored JIT's
     # first dispatch and its completion fence on private QCOM allocations.
     started = time.monotonic()
+    buf = _cache_warp_output(self.run_warp) if self.dispatch is not None and self.dispatch.capture is not None else None
     result = self.run_warp(**self.inputs, **frames)
     submitted = time.monotonic()
-    self.read_result(result, np.empty(SPEC.warped_shape, np.uint8))
+    if buf is not None:
+      if result._buffer() is not buf:
+        raise ValueError('Jetlink warp output binding mismatch')
+      self.cached_output = buf, result.uop
+    self._read_output(result, np.empty(SPEC.warped_shape, np.uint8))
     return (submitted - started) * 1000, (time.monotonic() - submitted) * 1000
 
   def save_prepared(self, path, width, height):
@@ -122,6 +212,15 @@ class Warp:
     result._buffer().copyout(memoryview(output_buffer).cast('B'))
     return output_buffer
 
+  def _read_output(self, result, output_buffer):
+    if self.cached_output is not None:
+      buf = _invalidate_output(result, self.cached_output)
+      if (output_buffer is not None and output_buffer.dtype == np.uint8 and output_buffer.shape == tuple(result.shape)
+          and output_buffer.flags.c_contiguous and output_buffer.flags.writeable):
+        buf.copyout(memoryview(output_buffer).cast('B'))
+        return output_buffer
+    return self.read_result(result, output_buffer)
+
   def __call__(self, bufs, transforms, *, prepare=None, output_buffer=None):
     from tinygrad import Tensor
     started = time.monotonic()
@@ -134,16 +233,18 @@ class Warp:
       if cache_key not in self.blobs:
         if len(self.blobs) >= 64:
           self.blobs.clear()
+          if self.dispatch is not None:
+            self.dispatch.bindings.clear()
         self.blobs[cache_key] = Tensor.from_blob(source.ctypes.data, (self.size,), dtype='uint8', device='QCOM')
       frames[arg] = self.blobs[cache_key]
     self.transforms['tfm'][:] = transforms['img']
     self.transforms['big_tfm'][:] = transforms['big_img']
     prepared = time.monotonic()
-    result = self.run_warp(**self.inputs, **frames)
+    result = self.dispatch(self.inputs, frames) if self.dispatch is not None else self.run_warp(**self.inputs, **frames)
     submitted = time.monotonic()
     if prepare is None:
       self.stage_timings = {}
-      output = self.read_result(result, output_buffer)
+      output = self._read_output(result, output_buffer)
       self.timings = (prepared - started, submitted - prepared, time.monotonic() - submitted)
       return output
     # QCOM submission is asynchronous. Only independent CPU context preparation
@@ -155,7 +256,7 @@ class Warp:
         prepare()
     finally:
       inputs_ready = time.monotonic()
-      output = self.read_result(result, output_buffer)
+      output = self._read_output(result, output_buffer)
       finished = time.monotonic()
       self.timings = (prepared - started, submitted - prepared, finished - submitted)
       self.stage_timings = {'warp_prepare_ms': (prepared - started) * 1000,
@@ -171,6 +272,23 @@ def _prime_worker_init():
     os.sched_setaffinity(0, {0, 1, 2})
 
 
+def _warm_sensors():
+  # Exercise the native strip reader and first FFT on private arrays only.
+  # No real camera, microphone, alert or inference history is consumed.
+  from openpilot.selfdrive.modeld.parallax.vision.side import SideStrips
+  side = SideStrips(np.array([[56., 0., 96.], [0., 56., 64.], [0., 0., 1.]]))
+  side.calibrate(np.zeros(3))
+  strips = side.extract(np.zeros((128, 192), np.uint8))
+  features = None
+  if os.getenv('CARROT_PARALLAX_AUDIO', '1') == '1':
+    from openpilot.selfdrive.modeld.parallax.audio import AudioBuffer, NEED
+    scratch = AudioBuffer()
+    for stamp, samples in enumerate((800, 800, NEED - 1600)):
+      scratch.add_audio(stamp, bytes(samples * 2))
+      features = scratch.features(stamp)
+  px.add_sensors(np.zeros(px.MOTION, np.float32), strips, features)
+
+
 def prime_restored_warp(size, prepared, inputs, frames):
   """Only Scarab has a separate GPU process. The adapter stays private until completion."""
   warp = Warp(*size, prepared=prepared, input_buffers=inputs)
@@ -179,6 +297,12 @@ def prime_restored_warp(size, prepared, inputs, frames):
   if px.V8:
     from openpilot.selfdrive.modeld.jetlink.noo_v8 import Navigation
     navigation = Navigation()
+    try:
+      _warm_sensors()
+    except Exception:
+      # Optional input failures must retain their existing live fallback.
+      import logging
+      logging.getLogger(__name__).exception('Parallax sensor warmup unavailable')
   return warp, navigation, timings
 
 

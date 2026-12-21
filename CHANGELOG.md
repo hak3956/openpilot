@@ -4,6 +4,22 @@
 
 ## 2026년 12월 21일
 
+### CarrotAssist에서 모델 변경 창을 닫을 때 앱이 종료되던 문제 수정
+
+안드로이드에서 뒤로가기 버튼이나 가장자리 제스처를 쓰면 모델 변경, 블루투스, OBD 진단, 설정 변경 이력, 블랙박스 다운로드 창만 닫힙니다. 차량 선택에서 차종 목록을 보고 있다면 제조사 목록으로 돌아갑니다. 앱 상단의 기기 이름을 눌러 CarrotAssist를 0.2.14로 업데이트하세요. 차량 업데이트는 필요 없습니다. [앱 안내](tools/carrot_android/README.md)
+
+### Jetson NOO v8 처리 시간 단축
+
+콤마의 영상 복사와 USB 전송 처리를 줄이고, Jetson이 기본 모델을 실행하는 동안 NOO v8의 지도 입력을 준비합니다. 모델 가중치와 제어 조건은 그대로입니다. 주차 후 콤마와 Jetson을 함께 업데이트하세요. [사용 조건과 주의사항](docs/user/ko/cruise-gap.md)
+
+### Jetson Parallax V4.2.0과 고속 차로 중앙 보정
+
+일반 Springbock과 NOO v8이 전방과 측면의 영상 특징을 함께 읽습니다. Parallax 조향 중 72km/h를 넘으면 차선에 따라 최대 0.3m/s² 범위에서 차로 중앙으로 보정합니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 정지하지 않을 수 있습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [적용 조건과 주의사항](docs/user/ko/cruise-gap.md)
+
+### Jetson Parallax 입력 처리 최적화
+
+[Parallax](docs/user/ko/cruise-gap.md)를 사용하는 콤마에서 측면 영상 처리 비용을 줄이고, 마이크 입력이 준비되는 동안 소리 특징을 나눠 계산합니다. 일반 Springbock과 NOO v8 모두 첫 프레임 전에 측면 영상 처리 모듈을 미리 불러옵니다. NOO v8에서는 같은 카메라 버퍼를 다시 사용할 때 입력 형식 검사도 줄였습니다. 기존 오디오 입력과 모델 설정은 유지됩니다. 콤마 업데이트 후 재시작하면 적용되며 Jetson 실행부는 그대로 사용합니다.
+
 ### Jetson Parallax V4.1.3 철회
 
 [공식 브랜치](https://github.com/commaai/openpilot/commit/b5a30116eb9f16a2bba5f0a3b89505f2e3b8ac24)에서 Model Y의 정차 전 제동 지연과 조향 성능 저하를 보고해 일반 Springbock과 NOO v8 모두 V4.1.2로 복귀했습니다. V4.1.3의 경적 예측 표시는 중단되며 저장한 설정은 유지됩니다. 두 버전은 호환되지 않습니다. 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. [모델 주의 사항](docs/user/ko/cruise-gap.md)을 확인하세요.
