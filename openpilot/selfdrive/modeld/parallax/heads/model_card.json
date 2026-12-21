@@ -1,21 +1,14 @@
 {
-  "name": "V4.2.0",
-  "id": "9a9f503c6e0e",
+  "name": "V4.2.2",
+  "id": "a2d28a0e936c",
   "date": "2026-12-20",
-  "summary": "Reads its camera features better, and today's takeovers are in.",
+  "summary": "V4.2.1's personal stage retrained with tonight's long highway drive's takeovers.",
   "sections": [
-    {
-      "title": "better",
-      "items": [
-        "Uses the side view at stops",
-        "Slows more near walkers in sim"
-      ]
-    },
     {
       "title": "watch for",
       "items": [
-        "Still does not stop for walkers",
-        "Highway lane wander"
+        "Highway lane wander",
+        "Still does not stop for walkers"
       ]
     }
   ]
