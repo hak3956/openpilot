@@ -4,6 +4,16 @@
 
 ## 2026년 12월 22일
 
+### 조향 연구 참여 옵션 추가
+
+콤마4와 Jetson Springbock NOO v8에서 수동 조향과 모델 예측을 비교할 수 있습니다. 기본값은 꺼짐이며 연구 결과는 차량 제어에 쓰이지 않습니다. 참여자가 직접 저장한 요약만 선택적으로 공유할 수 있습니다. [참여 방법과 수집 항목](openpilot/selfdrive/modeld/STEERING_RESEARCH.md)
+
+### Jetson Parallax V4.2.6 복귀와 콤마4 방향지시등 표시
+
+[공식 변경](https://github.com/commaai/openpilot/commit/4d765456de0b40ce88dd58524ccafd820aea5fa9)에 맞춰 일반 Springbock과 NOO v8 모두 V4.2.7에서 V4.2.6으로 돌아왔습니다. V4.2.7을 설치했다면 주차 후 시동을 끄고 콤마와 Jetson을 함께 업데이트하세요. 설정은 유지됩니다. 고속도로에서 차로를 벗어나거나 보행자 앞에서 멈추지 않을 수 있습니다.
+
+콤마4에서는 Parallax가 조향할 때 한쪽 방향지시등을 켜면 **Blinker seen**과 방향 아이콘이 표시됩니다. 기존 경고와 차로 변경 안내가 우선합니다. [모델 변경과 주의 사항](docs/user/ko/cruise-gap.md#carrot-cruise)
+
 ### 정체 구간 추종과 크루즈 복귀
 
 안전 모드에서도 설정한 추종응답성을 유지합니다. 차간 1단계와 응답성 5에서 서행 중 여유가 있을 때만 추종 목표를 조금 줄입니다.
