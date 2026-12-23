@@ -1,6 +1,10 @@
-# Parallax V4.2.11 for Carrot Cruise
+# Parallax V4.2.13 for Carrot Cruise
 
-[Upstream V4.2.11](https://github.com/commaai/openpilot/commit/2b6d516dbb4e008346a145502d7f9ee1bf0bc2f4) retains the V4.2.10 training method and adds recent drives and driver takeovers. Assisted driving is excluded from the personal dataset. The long-standstill rule applies only to personal training. US samples account for half of the fleet data in base training. The opt-in NOO study still evaluates V4.2.7 separately. The vision ONNX, feature layout and control eligibility are unchanged. Update both devices together. The standard and NOO v8 packages require `carrot_parallax_v4211_bsd` and `carrot_springbock_noo_v8_px4211_bsd`, respectively. The 2,214 floats in the reply include 144 scene values. Watch for highway lane drift and failure to stop for pedestrians.
+[Upstream V4.2.13](https://github.com/commaai/openpilot/commit/00b8f4c9cde3f708a8fe002dbc7932f98809e361) was retrained on the V4.2.12 drives. Carrot runs Parallax without a map. NOO v8 keeps its separate route input. The model may change lanes or turn unexpectedly and may take an exit from the wrong lane. Carrot does not issue blinker or reverse requests. Training uses a warm start for Big features and a request loss weight of 0.1 in both stages. Assisted driving is excluded from the personal dataset. The long-standstill rule applies only to personal training. US samples account for half of the fleet data in base training. The opt-in NOO study still evaluates V4.2.7 separately. The vision ONNX, feature layout and control eligibility are unchanged. Update both devices together. The standard and NOO v8 packages require `carrot_parallax_v4213_bsd` and `carrot_springbock_noo_v8_px4213_bsd`, respectively. The 2,214 floats in the reply include 144 scene values. Watch for highway lane drift and failure to stop for pedestrians.
+
+## Map input
+
+The upstream Navigation Alpha encoder takes three 256×256 channels and 38 route values. It produces a 192-value feature. The Jetlink interface has no Navigation Alpha source or switch. Both hosts pass no map to the head, which skips the map term entirely. Do not substitute the NOO v8 raster or a vector of zeros. The optional encoder is covered by the upstream training fixtures.
 
 ## Missing camera frames
 
