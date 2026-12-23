@@ -6,9 +6,15 @@ Does nothing until /data/ev6_ha.json exists:
 
   {"url": "https://<home assistant>/api/webhook/<webhook id>"}
 
-optional keys: "interval_s" (driving, default 15), "parked_interval_s" (default 120).
+optional keys: "interval_s" (driving, default 15), "parked_interval_s" (default 120), "live_interval_s" (default 60).
 - status  -> POST <url>        every interval while driving, every parked interval otherwise
-- trips   -> POST <url>_trip   once when the car is switched off; kept in /data/ev6_ha_queue.jsonl until sent
+- trips   -> POST <url>_trip   the trip so far every live interval while driving ("ended": false), again when the car
+                               is switched off, and twice more once it is final, at least 20 min apart: Home
+                               Assistant answers 200 even while it is starting and drops the data. Every trip has
+                               an "id", so Home Assistant replaces it instead of adding it again.
+- the last 100 trips stay in /data/ev6_ha_queue.jsonl; `touch /data/ev6_ha_resend` sends all of them again
+- the comma can boot with a clock that is days behind: trips are timed with the monotonic clock and only sent after
+  the time was checked against GPS or the server; "warn" lists what could not be checked (time, start_gps, end_gps)
 - state of charge comes from CAN (message 762 byte 15 = SoC x 2, same as the parked HUD screen, v18)
 - `touch /data/ev6_ha_off` stops sending (checked every few seconds)
 """
@@ -20,19 +26,30 @@ import os
 import threading
 import time
 import urllib.request
+from email.utils import parsedate_to_datetime
 
 CONFIG_PATH = "/data/ev6_ha.json"
 OFF_FLAG = "/data/ev6_ha_off"
-STATE_PATH = "/data/ev6_ha_state.json"  # total distance and the trip in progress (survives restarts)
-QUEUE_PATH = "/data/ev6_ha_queue.jsonl"  # finished trips not yet delivered
+RESEND_FLAG = "/data/ev6_ha_resend"
+STATE_PATH = "/data/ev6_ha_state.json"  # total distance, last position and the trip in progress (survives restarts)
+QUEUE_PATH = "/data/ev6_ha_queue.jsonl"  # finished trips; keys starting with "_" are ours and are not sent
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 DEFAULT_INTERVAL_S = 15.0
 DEFAULT_PARKED_INTERVAL_S = 120.0
+DEFAULT_LIVE_INTERVAL_S = 60.0
+CONFIG_READ_S = 5.0
 HTTP_TIMEOUT_S = 8.0
-QUEUE_MAX_TRIPS = 200
-STATE_SAVE_S = 60.0
-TRIP_RESUME_S = 600.0  # a restart within 10 min of the last save continues the same trip
+TRIPS_KEPT = 100  # delivered trips kept on the device
+QUEUE_MAX_TRIPS = 200  # including the ones not delivered yet
+SEND_TIMES = 2
+RESEND_GAP_S = 1200.0  # longer than Home Assistant takes to start and to save its states (every 15 min)
+STATE_SAVE_S = 10.0
+TRIP_RESUME_S = 600.0  # a restart within 10 min continues the same trip
+TRIP_END_S = 60.0  # the trip is final after this long switched off; shorter gaps belong to the same trip
 TRIP_MIN_KM = 0.1
+CLOCK_STEP_S = 5.0
+TIME_MIN, TIME_MAX = 1740096000.0, 2051222400.0  # 2025-02-21 .. 2035-01-01, same limits as timed.py
 PATH_SPACING_M = 50.0
 PATH_MAX_POINTS = 200  # keeps the trip attributes well under Home Assistant's 16 KB recorder limit
 
@@ -41,6 +58,13 @@ SOC_CAN_BUS = 0
 SOC_BYTE = 15
 SOC_REFRESH_S = 30.0
 SOC_MAX_AGE_S = 600.0
+
+GPS_MAX_AGE_S = 5.0
+GPS_MAX_ERROR_M = 50.0
+GPS_MAX_SPEED = 70.0  # m/s
+GPS_JUMP_M = 30.0
+GPS_SETTLE_FIXES = 3  # consecutive fixes that agree with each other
+GPS_GAP_M = 200.0  # driving further than this without GPS makes the start / end position an estimate
 
 KPH = 3.6
 ENGAGED_MIN_SPEED = 1.0  # m/s; standing still does not count towards the auto-driving share
@@ -72,25 +96,94 @@ def load_json(path: str, default):
 def save_json(path: str, data) -> None:
   tmp = path + ".tmp"
   with open(tmp, "w", encoding="utf-8") as f:
-    json.dump(data, f, ensure_ascii=False)
+    f.write(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False))
+    f.flush()
+    os.fsync(f.fileno())  # otherwise a power cut can leave an empty file behind
   os.replace(tmp, path)
+
+
+def boot_id() -> str:
+  try:
+    with open(BOOT_ID_PATH, encoding="utf-8") as f:
+      return f.read().strip()
+  except OSError:
+    return os.urandom(16).hex()
+
+
+class Clock:
+  """Wall-clock time on top of the monotonic clock, corrected once GPS or the server told the real time.
+
+  The system clock itself can be days behind after booting and jumps when it gets corrected, so it is only the
+  starting point. The server outranks GPS.
+  """
+
+  RANK = {"gps": 1, "server": 2}
+
+  def __init__(self):
+    self.offset = time.time() - time.monotonic()
+    self.source = ""
+
+  @property
+  def verified(self) -> bool:
+    return self.source != ""
+
+  def now(self) -> float:
+    return time.monotonic() + self.offset
+
+  def sync(self, epoch: float, mono: float, source: str) -> float:
+    """Returns by how many seconds the times taken so far have to be moved."""
+    if self.RANK[source] <= self.RANK.get(self.source, 0) or not TIME_MIN < epoch < TIME_MAX:
+      return 0.0
+    self.source = source
+    delta = epoch - mono - self.offset
+    if abs(delta) < CLOCK_STEP_S:
+      return 0.0
+    self.offset += delta
+    return delta
+
+
+class GpsFilter:
+  """Drops fixes that cannot be right: (0, 0), poor accuracy, or a jump no car can make."""
+
+  def __init__(self):
+    self._last: tuple[float, tuple[float, float]] | None = None
+    self._agreeing = 0
+
+  def update(self, mono: float, gps) -> tuple[float, float] | None:
+    pos = (float(gps.latitude), float(gps.longitude))
+    if (not gps.hasFix or not all(map(math.isfinite, pos)) or (abs(pos[0]) < 0.01 and abs(pos[1]) < 0.01)
+        or gps.horizontalAccuracy > GPS_MAX_ERROR_M):  # 0 = not reported (gpsLocation)
+      return None
+    if self._last is not None:
+      last_mono, last_pos = self._last
+      agrees = haversine_m(last_pos, pos) <= GPS_MAX_SPEED * (mono - last_mono) + GPS_JUMP_M
+      self._agreeing = self._agreeing + 1 if agrees else 0
+    self._last = (mono, pos)
+    return pos if self._agreeing >= GPS_SETTLE_FIXES - 1 else None
 
 
 class Trip:
   """Accumulates one drive (ignition on -> off) from speed, GPS and the engaged state."""
 
-  def __init__(self, start_ts: float, soc: float | None, pos: tuple[float, float] | None):
+  def __init__(self, trip_id: str, start_ts: float, soc: float | None, parked_pos: tuple[float, float] | None,
+               time_ok: bool):
+    self.id = trip_id
     self.start_ts = start_ts
     self.end_ts = start_ts
+    self.time_ok = time_ok  # start_ts / end_ts are based on a checked clock
+    self.ended = False
     self.distance_m = 0.0
     self.moving_s = 0.0
     self.engaged_m = 0.0
     self.max_speed = 0.0
     self.soc_start = soc
     self.soc_end = soc
-    self.start_pos = pos
-    self.end_pos = pos
-    self.path: list[list[float]] = [[round(pos[0], 5), round(pos[1], 5)]] if pos else []
+    self.parked_pos = parked_pos  # where the car stood before; the start when GPS comes up late
+    self.start_pos: tuple[float, float] | None = None
+    self.end_pos: tuple[float, float] | None = None
+    self.start_gps_ok = False
+    self.no_gps_m = 0.0  # driven since the last fix
+    self.path: list[list[float]] = []
     self._spacing = PATH_SPACING_M
 
   def update(self, now: float, dt: float, speed: float, engaged: bool, soc: float | None,
@@ -107,15 +200,52 @@ class Trip:
       if self.soc_start is None:
         self.soc_start = soc
       self.soc_end = soc
-    if pos is not None:
-      if self.start_pos is None:
-        self.start_pos = pos
-      self.end_pos = pos
-      if not self.path or haversine_m((self.path[-1][0], self.path[-1][1]), pos) >= self._spacing:
-        self.path.append([round(pos[0], 5), round(pos[1], 5)])
-        if len(self.path) > PATH_MAX_POINTS:
-          self.path = self.path[::2] + ([self.path[-1]] if len(self.path) % 2 == 0 else [])
-          self._spacing *= 2
+    if pos is None:
+      self.no_gps_m += step
+      return
+    if self.start_pos is None:
+      self._set_start(pos)
+    self.end_pos = pos
+    self.no_gps_m = 0.0
+    if not self.path or haversine_m((self.path[-1][0], self.path[-1][1]), pos) >= self._spacing:
+      self._add_to_path([pos])
+
+  def _set_start(self, pos: tuple[float, float]) -> None:
+    """First fix. After a longer way without GPS (garage) the parked position is the better start, if the distance
+    driven since then fits."""
+    self.start_pos = pos
+    self.start_gps_ok = self.distance_m <= GPS_GAP_M
+    if (not self.start_gps_ok and self.parked_pos is not None
+        and haversine_m(self.parked_pos, pos) <= self.distance_m * 1.1 + 100.0):
+      self.start_pos = self.parked_pos
+      self._add_to_path([self.parked_pos])
+
+  def _add_to_path(self, points) -> None:
+    self.path += [[round(p[0], 5), round(p[1], 5)] for p in points]
+    while len(self.path) > PATH_MAX_POINTS:
+      self.path = self.path[::2] + ([self.path[-1]] if len(self.path) % 2 == 0 else [])
+      self._spacing *= 2
+
+  def shift(self, seconds: float) -> None:
+    self.start_ts += seconds
+    self.end_ts += seconds
+    self.time_ok = True
+
+  def join(self, later: Trip) -> None:
+    """Continue this trip with the part recorded after the comma rebooted on the way."""
+    self.end_ts, self.ended = later.end_ts, later.ended
+    self.distance_m += later.distance_m
+    self.moving_s += later.moving_s
+    self.engaged_m += later.engaged_m
+    self.max_speed = max(self.max_speed, later.max_speed)
+    self.soc_start = later.soc_start if self.soc_start is None else self.soc_start
+    self.soc_end = later.soc_end if later.soc_end is not None else self.soc_end
+    if self.start_pos is None:
+      self.start_pos, self.start_gps_ok = later.start_pos, False
+    self.no_gps_m = later.no_gps_m if later.end_pos else self.no_gps_m + later.no_gps_m
+    self.end_pos = later.end_pos or self.end_pos
+    self._spacing = max(self._spacing, later._spacing)
+    self._add_to_path(later.path)
 
   def report(self) -> dict:
     km = self.distance_m / 1000.0
@@ -123,8 +253,14 @@ class Trip:
     soc_used = None
     if self.soc_start is not None and self.soc_end is not None:
       soc_used = round(self.soc_start - self.soc_end, 1)
+    start_pos = self.start_pos or self.parked_pos
+    warn = [name for name, bad in (("time", not self.time_ok), ("start_gps", not self.start_gps_ok),
+                                   ("end_gps", self.end_pos is None or self.no_gps_m > GPS_GAP_M)) if bad]
     return {
       "type": "trip",
+      "id": self.id,
+      "ended": self.ended,
+      "warn": warn,
       "start_ts": round(self.start_ts),
       "end_ts": round(self.end_ts),
       "distance_km": round(km, 2),
@@ -135,87 +271,153 @@ class Trip:
       "soc_start": self.soc_start,
       "soc_end": self.soc_end,
       "soc_used": soc_used,
-      "start_lat": self.start_pos[0] if self.start_pos else None,
-      "start_lon": self.start_pos[1] if self.start_pos else None,
+      "start_lat": start_pos[0] if start_pos else None,
+      "start_lon": start_pos[1] if start_pos else None,
       "end_lat": self.end_pos[0] if self.end_pos else None,
       "end_lon": self.end_pos[1] if self.end_pos else None,
       "path": self.path,
     }
 
   def to_dict(self) -> dict:
-    return {k: v for k, v in self.__dict__.items()}
+    return dict(self.__dict__)
 
   @classmethod
   def from_dict(cls, d: dict) -> Trip:
-    trip = cls.__new__(cls)
+    # defaults first: a trip saved by an earlier version has fewer fields
+    trip = cls(f"ts{round(d['start_ts'])}", d["start_ts"], None, None, False)
     trip.__dict__.update(d)
-    trip.start_pos = tuple(trip.start_pos) if trip.start_pos else None
-    trip.end_pos = tuple(trip.end_pos) if trip.end_pos else None
+    for name in ("parked_pos", "start_pos", "end_pos"):
+      pos = getattr(trip, name)
+      setattr(trip, name, tuple(pos) if pos else None)
     return trip
 
 
 class Sender:
   """Posts in its own thread so a slow hotspot never stalls the distance integration."""
 
-  def __init__(self):
+  def __init__(self, clock: Clock, boot: str):
+    self._clock = clock
+    self._boot = boot
     self._lock = threading.Lock()
     self._wake = threading.Event()
     self._status: dict | None = None
+    self._live: dict | None = None
+    self._trips = self._read_queue()
     self.url = ""
-    self.last_ok = 0.0
+    self.server_time: tuple[float, float] | None = None  # (epoch, monotonic) of the last answer
     threading.Thread(target=self._run, name="ev6-ha-send", daemon=True).start()
 
-  def send_status(self, url: str, payload: dict) -> None:
+  def send_status(self, payload: dict) -> None:
     with self._lock:
-      self.url, self._status = url, payload
+      self._status = payload
+    self._wake.set()
+
+  def send_live(self, report: dict) -> None:
+    """The trip so far; only the newest one matters, so it is not queued."""
+    with self._lock:
+      self._live = report
     self._wake.set()
 
   def queue_trip(self, report: dict) -> None:
     with self._lock:
-      trips = self._read_queue()[-(QUEUE_MAX_TRIPS - 1):] + [report]
-      with open(QUEUE_PATH + ".tmp", "w", encoding="utf-8") as f:
-        f.writelines(json.dumps(t, ensure_ascii=False) + "\n" for t in trips)
-      os.replace(QUEUE_PATH + ".tmp", QUEUE_PATH)
+      if self._live is not None and self._live["id"] == report["id"]:
+        self._live = None
+      self._trips = [t for t in self._trips if t["id"] != report["id"]]
+      self._trips.append(report | {"_sent": 0, "_sent_ts": 0, "_boot": self._boot})
+      delivered = [t["id"] for t in self._trips if t["_sent"] >= SEND_TIMES]
+      drop = delivered[:max(len(self._trips) - TRIPS_KEPT, 0)]
+      self._trips = [t for t in self._trips if t["id"] not in drop][-QUEUE_MAX_TRIPS:]
+      self._write_queue()
     self._wake.set()
+
+  def shift(self, seconds: float) -> None:
+    """The clock was corrected: also move the finished trips of this boot that were timed before that."""
+    with self._lock:
+      trips = [t for t in self._trips if t["_boot"] == self._boot and "time" in t["warn"]]
+      for t in trips:
+        t["start_ts"] += round(seconds)
+        t["end_ts"] += round(seconds)
+        t["warn"].remove("time")
+      if trips:
+        self._write_queue()
 
   @staticmethod
   def _read_queue() -> list[dict]:
+    trips = []
     try:
-      with open(QUEUE_PATH, encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
-    except (OSError, ValueError):
-      return []
+      with open(QUEUE_PATH, encoding="utf-8", errors="replace") as f:
+        for line in f:
+          try:
+            t = json.loads(line)
+            trips.append({"id": f"ts{t['start_ts']}", "ended": True, "warn": [], "_sent": 0, "_sent_ts": 0,
+                          "_boot": ""} | t)
+          except (ValueError, KeyError, TypeError):
+            continue  # a damaged line must not take the other trips with it
+    except OSError:
+      pass
+    return trips
 
-  @staticmethod
-  def _post(url: str, payload: dict) -> None:
-    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+  def _write_queue(self) -> None:
+    save_json(QUEUE_PATH, "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in self._trips))
+
+  def _next_trip(self, after: int) -> tuple[int, dict | None]:
+    """Oldest trip that still has to be sent (again), from position 'after' on."""
+    now = self._clock.now()
+    with self._lock:
+      for i, t in enumerate(self._trips[after:], after):
+        if t["_sent"] < SEND_TIMES and (t["_sent"] == 0 or abs(now - t["_sent_ts"]) >= RESEND_GAP_S):
+          return i, t
+    return 0, None
+
+  def _post(self, url: str, payload: dict) -> None:
+    data = {k: v for k, v in payload.items() if not k.startswith("_")}
+    req = urllib.request.Request(url, data=json.dumps(data, ensure_ascii=False).encode("utf-8"),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_S) as resp:
       resp.read()
+      mono = time.monotonic()
+      try:
+        epoch = parsedate_to_datetime(resp.headers["Date"]).timestamp()
+      except (TypeError, ValueError):
+        epoch = time.time()  # no usable header: online, so the system clock is the best there is
+    self.server_time = (epoch, mono)
+
+  def _check_resend_flag(self) -> None:
+    if os.path.exists(RESEND_FLAG):
+      os.remove(RESEND_FLAG)
+      with self._lock:
+        for t in self._trips:
+          t["_sent"] = 0
+        self._write_queue()
+
+  def step(self) -> None:
+    with self._lock:
+      url, status, live = self.url, self._status, self._live
+      self._status = self._live = None
+    if not url:
+      return
+    if status is not None:
+      self._post(url, status)  # first, because its answer also tells the time
+    if not self._clock.verified:
+      return
+    self._check_resend_flag()
+    i, trip = self._next_trip(0)
+    while trip is not None:  # oldest first; each one counts as sent only after it was delivered
+      self._post(url + "_trip", trip)
+      with self._lock:
+        trip["_sent"] += 1
+        trip["_sent_ts"] = round(self._clock.now())
+        self._write_queue()
+      i, trip = self._next_trip(i)
+    if live is not None and all(t["id"] != live["id"] for t in self._trips):  # not finished in the meantime
+      self._post(url + "_trip", live)
 
   def _run(self) -> None:
     while True:
       self._wake.wait(30.0)
       self._wake.clear()
-      with self._lock:
-        url, status, self._status = self.url, self._status, None
-      if not url:
-        continue
       try:
-        while True:  # oldest trip first; each one leaves the queue only after it was delivered
-          with self._lock:
-            trips = self._read_queue()
-          if not trips:
-            break
-          self._post(url + "_trip", trips[0])
-          with self._lock:
-            rest = self._read_queue()[1:]
-            with open(QUEUE_PATH + ".tmp", "w", encoding="utf-8") as f:
-              f.writelines(json.dumps(t, ensure_ascii=False) + "\n" for t in rest)
-            os.replace(QUEUE_PATH + ".tmp", QUEUE_PATH)
-        if status is not None:
-          self._post(url, status)
-        self.last_ok = time.time()
+        self.step()
       except Exception as exc:
         print(f"ev6_ha_bridge: send failed: {exc}", flush=True)
 
@@ -275,22 +477,43 @@ def last_gps_position() -> tuple[float, float] | None:
 def main() -> None:
   import openpilot.cereal.messaging as messaging
 
+  # wakes up with deviceState (2 Hz); the other services are read then, without waiting for them
   sm = messaging.SubMaster(["deviceState", "carState", "selfdriveState", "peripheralState", "pandaStates",
-                            "gpsLocationExternal", "gpsLocation"])
-  sender = Sender()
+                            "gpsLocationExternal", "gpsLocation"], poll="deviceState")
+  boot = boot_id()
+  clock = Clock()
+  sender = Sender(clock, boot)
   soc_reader = SocReader()
+  gps_filter = GpsFilter()
 
   saved = load_json(STATE_PATH, {})
   total_m = float(saved.get("total_m", 0.0))
-  trip = None
-  if saved.get("trip") and time.time() - float(saved.get("saved_ts", 0)) < TRIP_RESUME_S:
-    trip = Trip.from_dict(saved["trip"])
-  elif saved.get("trip"):
-    sender.queue_trip(Trip.from_dict(saved["trip"]).report())  # the car was switched off while we were down
-  last_save = last_send = 0.0
-  last_tick = last_param_read = time.monotonic()
-  was_started = trip is not None
-  last_pos = last_gps_position()
+  last_pos = tuple(saved["last_pos"]) if saved.get("last_pos") else last_gps_position()
+  same_boot = saved.get("boot") == boot
+  if same_boot:  # only the process restarted, the monotonic clock went on
+    clock.offset, clock.source = saved["clock"]
+  trip: Trip | None = None  # in progress
+  prev: Trip | None = None  # left unfinished by the previous boot; joined or finished below
+  unfinished = [Trip.from_dict(d) for d in (saved.get("prev"), saved.get("trip")) if d]
+  if unfinished:
+    if same_boot and saved.get("trip") and time.monotonic() - saved["mono"] < TRIP_RESUME_S:
+      trip = unfinished.pop()
+    elif not unfinished[-1].ended:
+      prev = unfinished.pop()
+
+  def finish(t: Trip) -> None:
+    t.ended = True
+    if t.distance_m >= TRIP_MIN_KM * 1000.0:
+      sender.queue_trip(t.report())
+
+  for t in unfinished:
+    finish(t)
+
+  config, url = None, ""
+  last_save = last_send = last_live = last_config = -math.inf  # -inf: due right away
+  last_tick = off_since = time.monotonic()
+  was_started = trip is not None and not trip.ended
+  fix, fix_time = None, -math.inf
 
   while True:
     sm.update(1000)
@@ -299,51 +522,88 @@ def main() -> None:
     tick = time.monotonic()
     dt = min(tick - last_tick, 5.0)
     last_tick = tick
-    now = time.time()
 
-    config = load_json(CONFIG_PATH, None) if not os.path.exists(OFF_FLAG) else None
-    url = str(config.get("url", "")).strip() if isinstance(config, dict) else ""
+    if tick - last_config >= CONFIG_READ_S:
+      last_config = tick
+      config = load_json(CONFIG_PATH, None) if not os.path.exists(OFF_FLAG) else None
+      url = str(config.get("url", "")).strip() if isinstance(config, dict) else ""
+      sender.url = url
 
     started = bool(sm["deviceState"].started)
     soc, soc_age = soc_reader.get()
 
-    pos = None
+    times = [(*sender.server_time, "server")] if sender.server_time else []
     for gps_name in ("gpsLocationExternal", "gpsLocation"):
       gps = sm[gps_name]
-      if sm.recv_frame[gps_name] > 0 and started and gps.hasFix and tick - sm.recv_time[gps_name] < 5.0:
-        pos = (gps.latitude, gps.longitude)
+      if started and sm.updated[gps_name] and gps.hasFix:
+        good = gps_filter.update(tick, gps)
+        if good is not None:
+          fix, fix_time = good, tick
+          times.append((gps.unixTimestampMillis / 1000.0, tick, "gps"))
         break
-    if pos is not None:
-      last_pos = pos
-    elif not started and tick - last_param_read > 60.0:
-      last_param_read = tick
-      last_pos = last_gps_position() or last_pos
+    pos = fix if started and tick - fix_time < GPS_MAX_AGE_S else None
+
+    save_now = started != was_started
+    for epoch, mono, source in times:
+      was_verified = clock.verified
+      delta = clock.sync(epoch, mono, source)
+      if delta or clock.verified != was_verified:
+        print(f"ev6_ha_bridge: clock checked with {source}, off by {delta:.0f} s", flush=True)
+        if trip is not None:
+          trip.shift(delta)
+        if not was_verified:
+          sender.shift(delta)
+        save_now = True
+    now = clock.now()
 
     cs = sm["carState"]
-    speed = float(cs.vEgo) if started else 0.0
+    speed = float(cs.vEgo) if started and tick - sm.recv_time["carState"] < 2.0 else 0.0
     engaged = bool(sm["selfdriveState"].enabled) if started else False
 
-    if started and not was_started:
-      trip = Trip(now, soc, pos)
-    if started and trip is not None:
+    if started:
+      if trip is None:
+        trip = Trip(f"{boot[:8]}-{round(tick)}", now, soc, last_pos, clock.verified)
+        last_live = tick
+      trip.ended = False
       trip.update(now, dt, speed, engaged, soc, pos)
       total_m += max(speed, 0.0) * dt
-    if not started and was_started and trip is not None:
-      if trip.distance_m >= TRIP_MIN_KM * 1000.0:
-        sender.queue_trip(trip.report())
-      trip = None
-      last_send = 0.0  # report "parked" right away
+    elif was_started:
+      off_since = tick
+      if trip is not None:
+        trip.ended = True  # may still go on: only final after TRIP_END_S
+      last_send = last_live = -math.inf  # report "parked" and the end of the trip right away
+    if pos is not None:
+      last_pos = pos
     was_started = started
+    parked_long = not started and tick - off_since >= TRIP_END_S
 
-    if now - last_save > STATE_SAVE_S or (trip is None and saved.get("trip")):
-      saved = {"total_m": total_m, "trip": trip.to_dict() if trip else None, "saved_ts": now}
-      save_json(STATE_PATH, saved)
-      last_save = now
+    if prev is not None and (parked_long or (started and clock.verified)):
+      if started and prev.time_ok and 0 <= trip.start_ts - prev.end_ts < TRIP_RESUME_S:
+        prev.join(trip)
+        trip = prev
+      else:
+        finish(prev)
+      prev, save_now = None, True
+    if parked_long and trip is not None:
+      finish(trip)
+      trip, save_now = None, True
 
-    interval = DEFAULT_INTERVAL_S if started else DEFAULT_PARKED_INTERVAL_S
-    if isinstance(config, dict):
-      interval = float(config.get("interval_s" if started else "parked_interval_s", interval))
-    if not url or tick - last_send < interval:
+    if save_now or tick - last_save >= (STATE_SAVE_S if started else math.inf):
+      last_save = tick
+      save_json(STATE_PATH, {"total_m": total_m, "last_pos": last_pos, "boot": boot, "mono": tick,
+                             "clock": [clock.offset, clock.source], "trip": trip.to_dict() if trip else None,
+                             "prev": prev.to_dict() if prev else None})
+
+    if not url:
+      continue
+    if (trip is not None and prev is None and clock.verified and trip.distance_m >= TRIP_MIN_KM * 1000.0
+        and tick - last_live >= (float(config.get("live_interval_s", DEFAULT_LIVE_INTERVAL_S)) if started else math.inf)):
+      last_live = tick
+      sender.send_live(trip.report())
+
+    interval = float(config.get("interval_s", DEFAULT_INTERVAL_S) if started
+                     else config.get("parked_interval_s", DEFAULT_PARKED_INTERVAL_S))
+    if tick - last_send < interval:
       continue
     last_send = tick
 
@@ -355,6 +615,7 @@ def main() -> None:
       v12 = None
     gear = str(cs.gearShifter) if started else "off"
     tpms = cs.tpms if started else None
+    current = trip if started else None
     payload = {
       "type": "status",
       "ts": round(now),
@@ -370,14 +631,14 @@ def main() -> None:
       "lon": round(last_pos[1], 6) if last_pos else None,
       "gps_fix": pos is not None,
       "total_km": round(total_m / 1000.0, 2),
-      "trip_km": round(trip.distance_m / 1000.0, 2) if trip else None,
-      "trip_s": round(trip.end_ts - trip.start_ts) if trip else None,
+      "trip_km": round(current.distance_m / 1000.0, 2) if current else None,
+      "trip_s": round(current.end_ts - current.start_ts) if current else None,
       "tpms_fl": round(tpms.fl, 1) if tpms and tpms.fl > 0 else None,
       "tpms_fr": round(tpms.fr, 1) if tpms and tpms.fr > 0 else None,
       "tpms_rl": round(tpms.rl, 1) if tpms and tpms.rl > 0 else None,
       "tpms_rr": round(tpms.rr, 1) if tpms and tpms.rr > 0 else None,
     }
-    sender.send_status(url, payload)
+    sender.send_status(payload)
 
 
 if __name__ == "__main__":
