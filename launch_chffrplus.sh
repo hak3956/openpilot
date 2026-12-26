@@ -684,6 +684,19 @@ function launch {
   export CARROT_STARTUP_RECOVERY=1
   cleanup_stale_git_lfs_hooks
 
+  # Before anything is built from half old and half new files. This launcher may
+  # be one of them, so start the finished one, at most once per boot.
+  if [ -z "${CARROT_UPDATE_FINISHED:-}" ]; then
+    local finished=0
+    bash "$DIR/scripts/finish_update.sh" "$DIR" || finished=$?
+    if [ "$finished" = 10 ]; then
+      export CARROT_UPDATE_FINISHED=1
+      unset AGNOS_VERSION
+      cd "$DIR"
+      exec "$DIR/launch_chffrplus.sh"
+    fi
+  fi
+
   # Check to see if there's a valid overlay-based update available. Conditions
   # are as follows:
   #
@@ -779,6 +792,13 @@ function launch {
   if ! run_startup_command bash "$DIR/scripts/ensure_params_build.sh"; then
     echo "Params registry build failed, not starting openpilot."
     show_startup_failure "Params registry build failed"
+  fi
+
+  # Manager runs too late to change the web version on the first upgraded boot.
+  local display_marker=/data/carrot/state/modern-display-v1.done
+  if [[ -f /AGNOS && -f /TICI && ! -f "$display_marker" ]]; then
+    python3 -m openpilot.common.startup_display "$display_marker" ||
+      echo "Could not migrate display selections. Continuing with saved settings and retrying next boot."
   fi
 
   # Export in the parent so manager also knows the external watchdog owns the

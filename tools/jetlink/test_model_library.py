@@ -37,6 +37,27 @@ def test_only_reviewed_models_selectable(store, key):
   assert not (store / 'selection.json').exists()
 
 
+def test_model_name_reuses_catalog_until_identity_changes(monkeypatch):
+  monkeypatch.syspath_prepend(str(C.ROOT / 'third_party/jetlink'))
+  from openpilot.selfdrive.modeld.jetlink.contracts import model_name, _catalog_model_name
+  calls = []
+  monkeypatch.setattr(C, 'available', lambda: {'model': {'name': 'Demo'}})
+  monkeypatch.setattr(C, 'model_spec', lambda key: calls.append(key) or {'sha256': 'a' * 64})
+  spec = SimpleNamespace(sha256='a' * 64, checkpoint='00112233-0000-0000-0000-000000000000')
+  _catalog_model_name.cache_clear()
+  try:
+    for _ in range(10):
+      assert model_name(SimpleNamespace(**vars(spec))) == 'Demo (00112233)'
+    assert calls == ['model']
+    spec.checkpoint = ''
+    assert model_name(spec) == 'Demo'
+    spec.sha256 = 'b' * 64
+    assert model_name(spec) == 'App model bbbbbbbbbbbb'
+    assert len(calls) == 3
+  finally:
+    _catalog_model_name.cache_clear()
+
+
 def test_official_inputs_and_retired_legacy_alias():
   assert set(C.available()) == {'n16', 'flip-flop', 'light-speed', 'light-speed-2', 'springbock', 'springbock-noo-v8'}
   assert C.catalog()['md-v3']['retired']
@@ -51,7 +72,7 @@ def test_official_inputs_and_retired_legacy_alias():
   for key in C.catalog():
     spec = ModelSpec.from_dict(C.model_spec(key))
     assert validate_model_spec(spec) is spec
-    names = {'springbock-noo-v8': 'Springbock + Parallax V4.2.14', 'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbock (96459b27)',
+    names = {'springbock-noo-v8': 'Springbock + Parallax V4.2.25', 'n16': 'N16 Nav (96244b1f)', 'springbock': 'Springbock (96459b27)',
              'light-speed-2': 'Light speed 2 (ea2f516f)', 'light-speed': 'Light speed (f22b8b34)',
              'flip-flop': 'Flip Flop (1365126a)', 'md-v3': 'Flip Flop (1365126a)'}
     assert model_name(spec) == names[key]
@@ -290,7 +311,7 @@ def test_parallax_signed_boot_selection(store, monkeypatch, mode, legacy_v4):
   assert pin == C.read_json(C.DIRECTORY / expected)
   if mode in (1, 2, 3):
     from openpilot.selfdrive.modeld.jetlink.contracts import model_name
-    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.2.14')
+    assert model_name(SimpleNamespace(sha256=pin['model']['sha256'])).endswith('V4.2.25')
   monkeypatch.setattr(C, 'boot_id', lambda: 'next')
   C.freeze_boot()
   assert C.parallax_profile() == (C.signed_parallax() if setting[0] == 2 else None)
@@ -413,6 +434,20 @@ def test_steering_study_needs_explicit_consent_and_reboot(store, monkeypatch):
   assert C.parallax_profile() == C.signed_parallax() and not C.study_active()
 
   C.select('springbock-noo-v8')
+  # The ordinary study cannot select the lab via backup, settings or a stale token.
+  token = C.storage() / 'shadow-lab-v1'
+  token.write_bytes(b'invalid')
+  assert not C.lab_consent()
+  token.write_bytes(b'windows+local-features-v1')
+  monkeypatch.setattr(C, 'boot_id', lambda: 'camera-lab')
+  C.freeze_boot()
+  lab = C.signed_parallax(noo=True, study=True, lab=True)
+  assert lab is not None and lab != trial and C.lab_active() and not C.study_active()
+  verify_signature(lab)
+  validate_manifest(lab)
+  assert jet.selected_release(store / 'host_release.json', required=True) == lab
+  token.unlink()
+  assert not C.lab_active()
   monkeypatch.setattr(C, 'boot_id', lambda: 'no-study-manifest')
   reader = C.read_json
   monkeypatch.setattr(C, 'read_json', lambda path: {} if path.name == 'noo-study-release.json' else reader(path))
