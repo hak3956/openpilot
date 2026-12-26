@@ -5,6 +5,7 @@ import time
 
 import numpy as np
 
+from openpilot.selfdrive.navigation import ev6_noo  # EV6 HUD sync v26
 from openpilot.selfdrive.navigation.helpers import ParkedPosition
 from openpilot.selfdrive.navigation.jetlink_demand import jetlink_map_demand
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
@@ -176,6 +177,8 @@ def main():
               advance = gps.speed * max(0., now - gps.time)
               pose = tracker.update_pose(gps.longitude, gps.latitude, advance)
               render_route = route
+              if ev6_noo.enabled() and jetlink_map_demand():  # EV6 HUD sync v26: only for the external model
+                pose, render_route = ev6_noo.map_view(tracker, pose, gps, advance)
               rendered_route_points = len(render_route)
             else:
               synthesized = synthesizer.synthesize(gps, sm['navInstructionCarrot'], renderer, now=started)

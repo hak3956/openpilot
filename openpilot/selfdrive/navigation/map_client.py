@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from openpilot.selfdrive.navigation.helpers import NavigationInputTracker, VALHALLA_COMMAND_COUNT
+from openpilot.selfdrive.navigation import ev6_noo  # EV6 HUD sync v26
 from openpilot.selfdrive.navigation.odin import encode_nav_instruction
 
 
@@ -76,6 +77,8 @@ class MapInput:
           speed,
           nav_map_valid=nav_map_valid,
         )
+        if ev6_noo.map_only(model):  # EV6 HUD sync v26: the external model navigates by the map alone
+          result['navigation'] = np.zeros_like(result['navigation'])
       else:
         self.nav_tracker.reset()
         result['navigation'] = np.zeros(VALHALLA_COMMAND_COUNT + 1, dtype=np.float32)
