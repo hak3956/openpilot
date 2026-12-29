@@ -107,7 +107,7 @@ Each entry in `carrot_settings.json` contains:
 | `title` | Title shown in Carrot Web |
 | `descr` | Direction of adjustment, mode numbers, and cautions |
 | `min` / `max` | Allowed range |
-| `unit` | Step used by the `+` and `-` controls |
+| `unit` | Suggested size of one change. In Carrot Web, `+` and `-` move by the `x1` to `x100` shown on the button |
 | `default` | Initial catalog value |
 
 ### The current value comes first
@@ -299,7 +299,7 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 
 [Carrot Cruise Mode](cruise-gap.md#carrot-cruise) 0 keeps standard control. In mode 3, set [LFA Button Mode](buttons-presets.md#button-modes) to 2, then tap and release LFA. Gray **Carrot** on comma four means standby. Engage regular cruise separately. With CarrotPilot controlling speed, the label turns green when Parallax assists, for example on approach to a signal stop or a guided turn.
 
-V4.4.3 highway lane centering requires eligible Parallax steering. Mode 1 and deceleration-only sections exclude it. Review the version and cautions in the [model dialog](carrot-web.md).
+V4.4.4 highway lane centering requires eligible Parallax steering. Mode 1 and deceleration-only sections exclude it. Review the version and cautions in the [model dialog](carrot-web.md).
 
 `MyDrivingMode` is `1` eco, `2` safe, `3` normal, or `4` high speed. High-speed mode ignores traffic-light control and increases acceleration tendency, so read its behavior before selecting it.
 

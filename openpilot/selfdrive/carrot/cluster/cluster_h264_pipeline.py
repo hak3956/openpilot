@@ -22,7 +22,8 @@ DEFAULT_H264_LIBRARY = OPENPILOT_ROOT / "system" / "loggerd" / "libcluster_h264_
 DEFAULT_H264_DEVICE = "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1"
 DEFAULT_H264_FFMPEG = "ffmpeg"
 DEFAULT_H264_FFMPEG_ENCODER = "libx264"
-DEFAULT_H264_SLICE_MAX_BYTES = 4096
+# EV6 HUD sync v28: 0 = one slice per frame; `touch /data/ev6_h264_slices` for upstream's 4096
+DEFAULT_H264_SLICE_MAX_BYTES = 4096 if os.path.exists("/data/ev6_h264_slices") else 0
 DEFAULT_H264_ENCODER_ALIGN = 16
 DEFAULT_H264_RATE_CONTROL = "vbr-cfr"
 

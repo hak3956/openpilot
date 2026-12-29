@@ -105,6 +105,7 @@ from cluster_scene import (
 )
 from cluster_system_monitor import SystemStats, SystemStatsSampler
 from cluster_vehicle_models import ego_model_name
+import ev6_mode3_draw  # EV6 HUD sync v27
 from cluster_utils import blink_visible, clamp
 
 
@@ -1666,6 +1667,7 @@ class ClusterUiRenderer:
         if not self._window_open:
             return
         self._close_park_textures()
+        ev6_mode3_draw.close(self)  # EV6 HUD sync v27
         if self._direct_nv12_readback is not None:
             self._direct_nv12_readback.close()
             self._direct_nv12_readback = None
@@ -1936,6 +1938,8 @@ class ClusterUiRenderer:
             self._ev6_draw_park_screen(state)
         elif self._ev6_reverse_screen_active(state):
             self._ev6_draw_reverse_screen(state)
+        elif ev6_mode3_draw.draw(self, state):  # EV6 HUD sync v27
+            return
         else:
             if signal_lights is None:
                 signal_lights = self._turn_signal_lights(state)
@@ -2552,6 +2556,9 @@ class ClusterUiRenderer:
         """Refresh the expensive trip-report panel outside the active frame target."""
         if clean_ui_enabled():  # EV6 HUD sync v23
             self._load_park_vehicle_models()
+        if ev6_mode3_draw.prepare(self, state):  # EV6 HUD sync v27
+            self._trip_report_cache_visible = False
+            return
         if self._ev6_park_screen_active(state) or self._ev6_reverse_screen_active(state):
             self._load_park_vehicle_models()
             self._prepare_park_model_texture(state)
@@ -5392,6 +5399,8 @@ class ClusterUiRenderer:
 
     def _effective_screen_mode(self, state: ClusterUiState) -> int:
         requested_screen_mode = getattr(self, "screen_mode", CLUSTER_SCREEN_MODE_DEFAULT)
+        if requested_screen_mode == 8:  # EV6 HUD sync v27
+            requested_screen_mode = CLUSTER_SCREEN_MODE_DEFAULT
         if (
             requested_screen_mode == CLUSTER_SCREEN_MODE_FULLSCREEN_3D
             and cluster_camera_view_is_road_camera(getattr(state, "camera_view_mode", 0))
