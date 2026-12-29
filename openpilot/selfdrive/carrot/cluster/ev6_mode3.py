@@ -456,6 +456,57 @@ def rear_of(longitudinal_m: float, lateral_m: float) -> float:
     return ahead + (beside - ahead) * float(smooth((abs(lateral_m) - 1.7) / 0.9))
 
 
+class Other:
+    """Somebody the Jetson has found (v32), with what is drawn of a cluster_scene.VehicleBox."""
+    __slots__ = ("kind", "width_m", "length_m", "height_m", "forward_x", "forward_y", "primary", "cut_in", "body_color", "shade")
+
+    def __init__(self, kind: str, size, forward=(0.0, 1.0), box=None, shade: float = 1.0) -> None:
+        self.kind, self.shade = kind, shade
+        self.width_m, self.length_m, self.height_m = size
+        self.forward_x, self.forward_y = forward if box is None or not box.primary else (box.forward_x, box.forward_y)
+        self.primary, self.cut_in = box is not None and box.primary, box is not None and box.cut_in
+        self.body_color = (255, 255, 255) if box is None else box.body_color
+
+
+def joined(vehicles: list, found: list, sizes: dict) -> list:
+    """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
+    keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""
+    near = []
+    for i, (box, middle, right) in enumerate(vehicles):
+        rear = middle - box.length_m * 0.5
+        for k, one in enumerate(found):
+            ahead, aside = abs(rear - one["x"]) / (3.5 + 0.18 * max(rear, 0.0)), abs(right - one["y"]) / (1.3 + 0.02 * max(rear, 0.0))
+            if ahead < 1.0 and aside < 1.0:
+                near.append((ahead + aside, i, k))
+    pairs, taken = {}, set()
+    for _, i, k in sorted(near):
+        if i not in pairs and k not in taken:
+            pairs[i] = k
+            taken.add(k)
+    out = []
+    for i, (box, middle, right) in enumerate(vehicles):
+        one = found[pairs[i]] if i in pairs else None
+        if one is None or one["kind"] == "car":
+            out.append((box, middle, right))
+        else:
+            other = Other(one["kind"], sizes[one["kind"]], (box.forward_x, box.forward_y), box)
+            out.append((other, middle + (other.length_m - box.length_m) * 0.5, right))
+    for k, one in enumerate(found):
+        if k in taken:
+            continue
+        size = sizes[one["kind"]]
+        forward = (0.0, float(one["faces"])) if one["faces"] else (0.0, 1.0) if one["kind"] == "ped" else \
+                  (math.copysign(1.0, one["across"]), 0.0)
+        deep = size[1] if one["faces"] or one["kind"] == "ped" else size[0]     # seen from the side
+        middle = one["x"] + deep * 0.5
+        # the same one twice, a little farther apart than above, is worse than one too few
+        double = any(abs(middle - m) < 0.5 * (size[1] + box.length_m) + 1.0 and abs(one["y"] - r) < 0.5 * (size[0] + box.width_m)
+                     for box, m, r in vehicles)
+        if not double and NEAR_M < middle < 110.0 and abs(one["y"]) < 9.0:
+            out.append((Other(one["kind"], size, forward, None, one["shade"]), middle, one["y"]))
+    return out
+
+
 def grid_triangles(grid: Grid) -> Grid:
     """The corners of a grid's triangles."""
     points, colors = grid

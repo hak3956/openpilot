@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EV6 HUD patch v30, on the comma: puts the EV6 HUD on a Jetson that has the panel, and sends it what only the comma knows.
+"""EV6 HUD patch v32, on the comma: puts the EV6 HUD on a Jetson that has the panel, and sends it what only the comma knows.
 
 Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jetson/on. Then
 - the display snapshot that goes to the Jetson anyway also has the battery %, the position (for the map and the weather) and which of
@@ -9,6 +9,7 @@ Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jets
 
 usage: python3 ev6_jetson.py key       this comma's public key, as the setup.json for the Jetson's card
                              install [address] [--now]   install at once; --now restarts the HUD (only while parked)
+                             cars on | cars off          people, two-wheelers, cars and trucks in mode 3, found by the Jetson (v32)
                              status [address] | on | off | remove [address] | forget (after the card was written again)
 """
 from __future__ import annotations
@@ -28,6 +29,9 @@ HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
 ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
 SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
+CARS_ON = HOME / "cars"                       # v32
+CARS_NAMES = ("yolox_tiny.1.trt10.3.0.engine", "yolox_tiny.2.trt10.3.0.engine")
+CARS_FROM = Path(__file__).resolve().with_name("ev6_cars")
 BATTERY_OFF, WEATHER_OFF, MAP_OFF = Path("/data/ev6_battery_off"), Path("/data/ev6_weather_off"), Path("/data/ev6_map_off")
 REMOTE_HOST = "/opt/carrot-jetlink/ev6/current/host.py"
 PARKED_S, AGAIN_S, LATER_S = 20.0, 60.0, 1800.0
@@ -47,12 +51,12 @@ class Sender:
   def value(self, now: float) -> dict:
     if now >= self.look_at:
       self.look_at = now + 2.0
-      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists()}
+      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists()}
     self.sm.update(0)
     p = self.position(self.sm)
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
-            "map": self.flags["map"], "weather": self.flags["weather"]}
+            "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False)}
 
 
 _sender: Sender | None = None
@@ -194,7 +198,8 @@ def bring_up_to_date(address: str) -> tuple[dict, list[str]]:
     with PACKAGE.open("rb") as source:
       state = last_json(ssh(address, INSTALL, stdin=source, timeout=300.0))
     sent.append("HUD")
-  for name, path in SEND.items():
+  cars = {name: CARS_FROM / name for name in CARS_NAMES} if CARS_ON.exists() else {}
+  for name, path in {**SEND, **cars}.items():
     if not path.is_file() or not path.stat().st_size:
       continue
     size, there = path.stat().st_size, state.get("files", {}).get(name)
@@ -233,6 +238,13 @@ def describe(state: dict) -> str:
     lines.append("지금 화면: " + ("EV6 HUD" if running.get("shown") == "ev6" else f"순정 HUD ({running.get('reason')})"))
   files = state.get("files", {})
   lines.append(f"주차 사진: {'있음' if 'park_car.png' in files else '없음'}, 지도: {'있음' if 'kr-roads.pmtiles' in files else '없음'}")
+  if CARS_ON.exists():
+    there, cars = all(name in files for name in CARS_NAMES), state.get("cars") or {}
+    lines.append("차종 표시: 켜짐, " + ("젯슨에 아직 파일이 없습니다" if not there else f"중단됨 ({cars['off']})" if "off" in cars else
+                 f"대기 중 ({cars['waits']})" if "waits" in cars else "찾는 중" if cars.get("looks") == "yes" else
+                 f"못 찾는 중 ({cars['looks']})" if "looks" in cars else "아직 시작 전"))
+  else:
+    lines.append("차종 표시: 꺼짐")
   return "\n".join(lines)
 
 
@@ -258,6 +270,16 @@ def run(arguments: list[str]) -> int:
   elif action == "off":
     ON.unlink(missing_ok=True)
     print("껐습니다. 젯슨에 설치된 것은 그대로입니다 (지우려면 remove).")
+  elif action == "cars" and given in ("on", "off"):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if given == "on":
+      if not all((CARS_FROM / name).is_file() for name in CARS_NAMES):
+        raise Problem("이 버전에는 차종 표시용 파일이 없습니다.")
+      CARS_ON.touch()
+      print("차종 표시를 켰습니다. 다음 주차 중 자동 설치 때 필요한 파일(20 MB)을 젯슨으로 보냅니다 (바로 하려면 install --now).")
+    else:
+      CARS_ON.unlink(missing_ok=True)
+      print("차종 표시를 껐습니다. 몇 초 뒤에 멈춥니다.")
   elif action == "forget":
     KNOWN.unlink(missing_ok=True)
     print("다음 연결 때 젯슨을 새로 기억합니다.")

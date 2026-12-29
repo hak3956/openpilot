@@ -34,6 +34,8 @@ MAX_VERTICES = 24000
 MAX_MAP_VERTICES = 60000
 CLAY_FILE = Path(__file__).resolve().parent / "assets/ev6_clay_car.npz"
 CLAY_OFF = Path("/data/ev6_clay_off")
+OTHERS_FILE = CLAY_FILE.with_name("ev6_clay_others.npz")      # v32, only on a Jetson: a truck, a motorcycle, a person
+SIZES = {"car": (1.9, 4.6, 1.6), "truck": (2.4, 7.0, 2.9), "moto": (0.85, 2.0, 1.7), "ped": (0.65, 0.4, 1.75)}   # width, length, height
 CLAY, CLAY_LEAD = (190, 179, 164), (232, 222, 208)
 
 
@@ -86,14 +88,14 @@ class Ground:
         rl.unload_material(self.material)
 
 
-def clay_model():
-    """The grey car as a model of 1 x 1 x 1 m (x right, y ahead, z up) like the others, or None."""
+def clay_model(file=CLAY_FILE, name=""):
+    """The grey car (or another road user) as a model of 1 x 1 x 1 m (x right, y ahead, z up) like the others, or None."""
     if CLAY_OFF.exists():
         return None
     try:
-        with np.load(CLAY_FILE) as f:
-            points = f["points"].astype(np.float32) * (float(f["scale"]) / 32767.0)
-            light, faces = f["light"], f["quads"][:, [0, 1, 2, 0, 2, 3]].reshape(-1).astype(np.uint16)
+        with np.load(file) as f:
+            points = f[name + "points"].astype(np.float32) * (float(f[name + "scale"]) / 32767.0)
+            light, faces = f[name + "light"], f[name + "quads"][:, [0, 1, 2, 0, 2, 3]].reshape(-1).astype(np.uint16)
     except (OSError, KeyError, ValueError) as exc:
         print(f"EV6 mode 3: no clay cars: {exc!r}", flush=True)
         return None
@@ -124,6 +126,7 @@ class Screen:
         self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
         self.map_retry = -math.inf
         self.clay = clay_model()
+        self.others: dict | None = None               # v32: their models, once somebody is found
         self.target = rl.load_render_texture(int(M.W) * SCALE, int(M.H) * SCALE)
         if not self.target.id:
             raise RuntimeError("no render texture for mode 3")
@@ -136,8 +139,9 @@ class Screen:
         self.map.stop()
         self.ground.close()
         self.map_ground.close()
-        if self.clay is not None:
-            rl.unload_model(self.clay)
+        for model in (self.clay, *(self.others or {}).values()):
+            if model is not None:
+                rl.unload_model(model)
         rl.unload_render_texture(self.target)
 
     # --- text ------------------------------------------------------------------------------------------------------------
@@ -298,7 +302,9 @@ class Screen:
     # --- cars -----------------------------------------------------------------------------------------------------------------
     def road_users(self, state) -> list:
         """(box, its middle ahead, to the right) of each, the farthest first. The normal screen's choice of them, so the same
-        car does not show twice. Cars that a Jetson finds in the picture would join here."""
+        car does not show twice. Those that a Jetson finds in the picture (v32) join them, or tell what they are."""
+        import cluster_renderer as cr
+
         scene = self.r._scene_for_state(state, True, self.r._current_theme())
         out = []
         for box in scene.vehicles:
@@ -308,6 +314,20 @@ class Screen:
             middle = M.rear_of(box.longitudinal_m, right) + box.length_m * 0.5
             if M.NEAR_M < middle < 110.0 and abs(right) < 9.0:
                 out.append((box, middle, right))
+        others, found = getattr(cr, "EV6_OTHERS", None), None
+        if others is not None and self.clay is not None:
+            try:
+                found = others.view(state.speed_kph / 3.6)
+            except Exception as exc:                    # the rest of the screen goes on without them
+                if os.environ.get("EV6_MODE3_STRICT"):
+                    raise
+                print(f"EV6 cars: switched off, {exc!r}", flush=True)
+                others.stop()
+                cr.EV6_OTHERS = None
+        if found:
+            if self.others is None:
+                self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
+            out = M.joined(out, found, SIZES)
         return sorted(out, key=lambda item: -item[1])
 
     @staticmethod
@@ -338,6 +358,14 @@ class Screen:
                                                           (M.HORIZON_Y - M.H) / f * near, M.HORIZON_Y / f * near, near, 300.0))
             rl.rl_disable_backface_culling()
             up = rl.Vector3(0.0, 0.0, 1.0)
+            others = [v for v in vehicles if (self.others or {}).get(getattr(v[0], "kind", "car")) is not None]
+            for box, middle, right in others:
+                paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else CLAY_LEAD if box.primary else CLAY
+                shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade
+                rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, middle, 0.0), up,
+                                 math.degrees(math.atan2(-box.forward_x, box.forward_y)),
+                                 rl.Vector3(box.width_m, box.length_m, box.height_m), color([c * shade for c in paint[:3]]))
+            vehicles = [v for v in vehicles if not any(v is other for other in others)]
             if self.clay is not None:
                 for box, middle, right in vehicles:
                     paint = CLAY_LEAD if box.primary else CLAY
@@ -345,7 +373,7 @@ class Screen:
                         paint = cr.VEHICLE_CUTIN_TINT
                     elif tuple(box.body_color[:3]) in (tuple(cr.RED), tuple(cr.AMBER)):
                         paint = box.body_color[:3]                 # comes towards us or crosses
-                    shade = 0.45 + 0.55 * float(M.far_fade(middle))
+                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0)
                     rl.draw_model_ex(self.clay, rl.Vector3(right, middle, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
                                      rl.Vector3(box.width_m, box.length_m, box.height_m), color([c * shade for c in paint[:3]]))
             elif r._other_vehicle_models:
@@ -766,6 +794,9 @@ def prepare(renderer, state) -> bool:
     if not wanted(renderer, state):
         if getattr(renderer, "_ev6_mode3", None) is not None:
             renderer._ev6_mode3.map.rest(now)
+            import cluster_renderer as cr
+            if getattr(cr, "EV6_OTHERS", None) is not None:      # v32
+                cr.EV6_OTHERS.rest()
         return False
     if now < getattr(renderer, "_ev6_mode3_retry", -math.inf):
         return False
