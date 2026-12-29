@@ -1,4 +1,4 @@
-"""EV6 HUD patch v27, v29: draws the "mode 3" driving layout (what and where: ev6_mode3.py; origin and license there).
+"""EV6 HUD patch v27, v29, v36: draws the "mode 3" driving layout (what and where: ev6_mode3.py; origin and license there).
 
 Used while ClusterHudScreenMode is 8 (cluster_config.CLUSTER_SCREEN_MODE_EV6_MODE3); the P and R screens go first. The hooks in
 cluster_renderer.py call prepare() before a frame's render target is bound - the whole screen is drawn there at twice the
@@ -121,6 +121,13 @@ class Screen:
     def __init__(self, renderer) -> None:
         self.r = renderer
         self.anim = M.Animator()
+        # v36: the live HUD's reader of the car's messages tells the lines' colours apart
+        import cluster_route_replay
+        plain = getattr(cluster_route_replay, "lane_color_from_code", None)
+        if plain is not None and not hasattr(plain, "ev6"):
+            told = lambda code: M.lane_color(plain, code)  # noqa: E731
+            told.ev6 = True
+            cluster_route_replay.lane_color_from_code = told
         self.fonts: dict = {}
         self.ground, self.map_ground = Ground(), Ground(MAX_MAP_VERTICES)
         self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
@@ -255,7 +262,9 @@ class Screen:
     # --- the frame ----------------------------------------------------------------------------------------------------------
     def compose(self, state, signal_lights, extras: M.Extras, now: float) -> None:
         metric = bool(self.r.is_metric)
-        self.anim.update(state, metric, now)
+        low = calm_alert(state) is not None or getattr(getattr(state.navi_live, "route", None), "remaining_distance_m", 0) > 0
+        self.anim.update(state, metric, now, low)
+        eye = self.anim.view.update(state, now, self.anim.low_a)
         vehicles = self.road_users(state)              # may build meshes: before the target is bound
         rl.begin_texture_mode(self.target)
         try:
@@ -264,11 +273,14 @@ class Screen:
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
                 lead = min((v[1] - v[0].length_m * 0.5 for v in vehicles if abs(v[2]) < 1.4 and v[1] > 4.0), default=None)
-                shadows = [self.shadow(right, middle, v.width_m, v.length_m) for v, middle, right in vehicles]
-                self.ground.draw(M.road_grids(state, self.anim.odometer_m, None if lead is None else lead - 0.8) + shadows)
+                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, None if lead is None else lead - 0.8)
+                for box, middle, right in vehicles:
+                    place, (width, length, _) = M.drawn(box, middle)
+                    grids.append(self.shadow(eye, right, place, width, length))
+                self.ground.draw(grids)
             finally:
                 rl.rl_pop_matrix()
-            self.cars(state, vehicles)
+            self.cars(eye, state, vehicles)
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
@@ -331,40 +343,41 @@ class Screen:
         return sorted(out, key=lambda item: -item[1])
 
     @staticmethod
-    def shadow(right, middle, width, length):
+    def shadow(eye: M.Eye, right, middle, width, length):
         ahead = middle + length * np.array([-0.56, -0.48, 0.48, 0.56])
         across = right + width * np.array([-0.62, -0.48, 0.48, 0.62])
-        points = M.project(across[None], ahead[:, None])
-        alpha = 0.75 * np.outer([0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]) * M.far_fade(middle)
+        points = eye.project(across[None], ahead[:, None])
+        alpha = 0.75 * np.outer([0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]) * M.far_fade(middle) * M.side_fade(points[..., 0])
         return points, M.rgba((0, 0, 0), alpha)
 
-    def cars(self, state, vehicles) -> None:
+    def cars(self, view: M.Eye, state, vehicles) -> None:
         import cluster_renderer as cr
         from cluster_scene import EV6_EGO_HEIGHT_M, EV6_EGO_LENGTH_M, EV6_EGO_WIDTH_M
 
         r = self.r
-        eye = rl.Vector3(0.0, M.EYE_Y, M.EYE_UP)
-        camera = rl.Camera3D(eye, rl.Vector3(0.0, M.EYE_Y + 10.0, M.EYE_UP), rl.Vector3(0.0, 0.0, 1.0), 45.0,
+        eye = rl.Vector3(*view.place)
+        camera = rl.Camera3D(eye, rl.Vector3(*(view.place + 10.0 * view.axis)), rl.Vector3(0.0, 0.0, 1.0), 45.0,
                              rl.CameraProjection.CAMERA_PERSPECTIVE)
         at = rl.ffi.new("float[]", [eye.x, eye.y, eye.z])
         for shader, loc in r._vehicle_shaders:
             if loc >= 0:
                 rl.set_shader_value(shader, loc, at, rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3)
-        near, f = 2.0, M.FOCAL
+        near, f = 1.0, M.FOCAL
         rl.begin_mode_3d(camera)
         try:
-            # M.project()'s eye: level, with the horizon above the middle of the panel
+            # as M.Eye.project(): its axis is not in the middle of the panel
             rl.rl_set_matrix_projection(rl.matrix_frustum(-M.CENTER_X / f * near, (M.W - M.CENTER_X) / f * near,
-                                                          (M.HORIZON_Y - M.H) / f * near, M.HORIZON_Y / f * near, near, 300.0))
+                                                          (view.row - M.H) / f * near, view.row / f * near, near, 300.0))
             rl.rl_disable_backface_culling()
             up = rl.Vector3(0.0, 0.0, 1.0)
             others = [v for v in vehicles if (self.others or {}).get(getattr(v[0], "kind", "car")) is not None]
             for box, middle, right in others:
                 paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else CLAY_LEAD if box.primary else CLAY
                 shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade
-                rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, middle, 0.0), up,
+                place, size = M.drawn(box, middle)
+                rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, place, 0.0), up,
                                  math.degrees(math.atan2(-box.forward_x, box.forward_y)),
-                                 rl.Vector3(box.width_m, box.length_m, box.height_m), color([c * shade for c in paint[:3]]))
+                                 rl.Vector3(*size), color([c * shade for c in paint[:3]]))
             vehicles = [v for v in vehicles if not any(v is other for other in others)]
             if self.clay is not None:
                 for box, middle, right in vehicles:
@@ -374,8 +387,9 @@ class Screen:
                     elif tuple(box.body_color[:3]) in (tuple(cr.RED), tuple(cr.AMBER)):
                         paint = box.body_color[:3]                 # comes towards us or crosses
                     shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0)
-                    rl.draw_model_ex(self.clay, rl.Vector3(right, middle, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
-                                     rl.Vector3(box.width_m, box.length_m, box.height_m), color([c * shade for c in paint[:3]]))
+                    place, size = M.drawn(box, middle)
+                    rl.draw_model_ex(self.clay, rl.Vector3(right, place, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
+                                     rl.Vector3(*size), color([c * shade for c in paint[:3]]))
             elif r._other_vehicle_models:
                 for box, middle, right in vehicles:
                     index = r._other_model_index(box)
@@ -386,13 +400,15 @@ class Screen:
                     yaw = math.degrees(math.atan2(-box.forward_x, box.forward_y))
                     shade = 0.45 + 0.55 * float(M.far_fade(middle))  # into the dark far away; a car seen through looks broken
                     tint = [c * shade for c in (M.WHITE if painted else warning)]
-                    rl.draw_model_ex(r._other_vehicle_models[index], rl.Vector3(right, middle, 0.0), up, yaw,
-                                     rl.Vector3(box.width_m, box.length_m, box.height_m), color(tint))
+                    place, size = M.drawn(box, middle)
+                    rl.draw_model_ex(r._other_vehicle_models[index], rl.Vector3(right, place, 0.0), up, yaw,
+                                     rl.Vector3(*size), color(tint))
             model, name = r._ego_model(cr.ego_model_name(state.car_fingerprint))
             size = (EV6_EGO_WIDTH_M, EV6_EGO_LENGTH_M, EV6_EGO_HEIGHT_M) if name == "ev6" else (1.95, 4.68, 1.5)
             model = model or r._vehicle_model
             if model is not None:
-                rl.draw_model_ex(model, rl.Vector3(0.0, (M.REAR_M + M.FRONT_M) * 0.5, 0.0), up, 0.0, rl.Vector3(*size), rl.WHITE)
+                rl.draw_model_ex(model, rl.Vector3(0.0, (M.REAR_M + M.NOSE_M) * 0.5, 0.0), up, 0.0,
+                                 rl.Vector3(*(M.CAR_SCALE * v for v in size)), rl.WHITE)
         finally:
             rl.rl_draw_render_batch_active()
             rl.rl_enable_backface_culling()
@@ -419,14 +435,14 @@ class Screen:
         self.map_view = view or self.map_view
         if self.map_view is None or self.map_a <= 0.0:
             return
-        alpha = float(M.smooth(self.map_a))
-        roads = MAP.road_triangles(self.map_view, self.map.roads, alpha)
+        alpha, low = float(M.smooth(self.map_a)), float(M.smooth(self.anim.turn_a))
+        roads = MAP.road_triangles(self.map_view, self.map.roads, alpha, low)
         parts = [] if roads is None else [roads]
-        parts += [M.grid_triangles(grid) for grid in MAP.route_grids(self.map_view, self.map.route, alpha)]
+        parts += [M.grid_triangles(grid) for grid in MAP.route_grids(self.map_view, self.map.route, alpha, low)]
         self.map_ground.triangles(parts)
         cx, cy = MAP.CX, MAP.CY
-        self.polygon([(cx, cy - 15.0), (cx + 15.0, cy + 12.0), (cx, cy + 6.0)], M.WHITE, alpha)
-        self.polygon([(cx, cy - 15.0), (cx, cy + 6.0), (cx - 15.0, cy + 12.0)], M.WHITE, alpha)
+        self.polygon([(cx, cy - 20.0), (cx + 20.0, cy + 16.0), (cx, cy + 8.0)], M.WHITE, alpha)
+        self.polygon([(cx, cy - 20.0), (cx, cy + 8.0), (cx - 20.0, cy + 16.0)], M.WHITE, alpha)
 
     # --- lights at the sides ----------------------------------------------------------------------------------------------------
     def washes(self, now: float) -> None:
@@ -626,7 +642,7 @@ class Screen:
 
     # --- right ------------------------------------------------------------------------------------------------------------------------
     def status(self, state, extras: M.Extras) -> None:
-        """From the right: the clock (as set: "ShowDateTime"), the temperature outside, the battery."""
+        """From the right: the clock (v36: whatever "ShowDateTime" says), the temperature outside, the battery."""
         x, cy = M.TURN_RIGHT, 47.0
         parts = 0
 
@@ -636,8 +652,9 @@ class Screen:
                 return x - 38.0
             return x
 
-        if state.center_clock_text:
-            x -= self.text(state.center_clock_text[:5].strip(), x, cy, 38.0, weight="regular", align=1.0)
+        clock = M.clock_text()
+        if clock:
+            x -= self.text(clock, x, cy, 38.0, weight="regular", align=1.0)
             parts += 1
         if extras.outside_c is not None:
             x = divide(x)
@@ -689,11 +706,11 @@ class Screen:
         turn, a = self.anim.turn, self.anim.turn_a
         if turn is None or a < 0.5:                    # its lines lie over each other: it cannot fade
             return
-        self.turn_icon(turn.icon, M.TURN_X + 35.0, 136.0, 70.0)
+        self.turn_icon(turn.icon, M.TURN_X + 35.0, 124.0, 70.0)
         x = M.TURN_X + 92.0
         value, unit = M.distance_text(turn.distance_m, metric)
-        end = x + self.text(value, x, 122.0, 64.0) + 4.0
-        end += self.text(unit, end, 131.0, 34.0, M.MUTED, weight="regular")
+        end = x + self.text(value, x, 112.0, 60.0) + 4.0
+        end += self.text(unit, end, 120.0, 34.0, M.MUTED, weight="regular")
         if turn.next_icon:
             value, unit = M.distance_text(turn.next_m, metric)
             text = value + unit
@@ -702,11 +719,11 @@ class Screen:
             if end + 20.0 + wide <= M.TURN_RIGHT:
                 left = M.TURN_RIGHT - wide
                 if end + 28.0 + self.width(label, 22.0, "regular") + wide <= M.TURN_RIGHT:
-                    self.text(label, left - 8.0, 128.0, 22.0, M.MUTED, weight="regular", align=1.0)
-                self.turn_icon(turn.next_icon, left + 15.0, 128.0, 28.0)
-                self.text(text, M.TURN_RIGHT, 128.0, 28.0, align=1.0)
+                    self.text(label, left - 8.0, 117.0, 22.0, M.MUTED, weight="regular", align=1.0)
+                self.turn_icon(turn.next_icon, left + 15.0, 117.0, 28.0)
+                self.text(text, M.TURN_RIGHT, 117.0, 28.0, align=1.0)
         road, size = self.fit(turn.road, 30.0, M.TURN_RIGHT - x, 22.0, "regular")
-        self.text(road, x, 172.0, size, (200, 206, 214), weight="regular")
+        self.text(road, x, 157.0, size, (200, 206, 214), weight="regular")
 
     def lanes(self) -> None:
         lanes, a = self.anim.lanes, self.anim.lanes_a
@@ -714,6 +731,8 @@ class Screen:
             return
         pitch = min(54.0, 440.0 / len(lanes))
         size, cy = pitch * 0.78, 48.0
+        wide = pitch * len(lanes) + 16.0               # at a stop the road goes on behind them
+        self.box(M.CENTER_X - wide * 0.5, cy - size * 0.68 - 8.0, wide, size * 1.36 + 16.0, 14.0, M.BG, 0.88)
         for i, lane in enumerate(lanes):
             cx = M.CENTER_X + (i - (len(lanes) - 1) * 0.5) * pitch
             if lane.take:
@@ -733,7 +752,7 @@ class Screen:
         self.box(x + 1.5, y + 1.5, w - 3.0, h - 3.0, 16.5, (18, 22, 29))
         value, unit = M.distance_text(route.remaining_distance_m, metric)
         ko = self.r.language == "ko"
-        runs = [("도착" if ko else "ETA", 24.0, M.MUTED, 8.0), (M.arrival_text(route.remaining_time_s), 34.0, M.WHITE, 7.0),
+        runs = [("도착" if ko else "ETA", 24.0, M.MUTED, 8.0), (M.clock_text(route.remaining_time_s), 34.0, M.WHITE, 7.0),
                 (f"({M.minutes_text(route.remaining_time_s)})" if ko else f"({int(route.remaining_time_s / 60 + 0.5)} min)", 24.0, M.MUTED, 34.0),
                 (value, 34.0, M.WHITE, 4.0), (unit, 24.0, M.MUTED, 0.0)]
         at = M.CENTER_X - sum(self.width(t, size) + gap for t, size, _, gap in runs) * 0.5

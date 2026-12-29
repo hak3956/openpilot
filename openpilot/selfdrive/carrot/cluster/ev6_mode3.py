@@ -1,7 +1,7 @@
 """EV6 HUD patch v27: the "mode 3" driving layout - what to show and where, without raylib (see ev6_mode3_draw.py).
 
 Adapted from HUD layout 3 of https://github.com/leehyuk1108/carrotpilot (branch WIP-FR: cluster_layout3.py, cluster_road.py,
-cluster_lanes.py), MIT License, Copyright (c) 2018, Comma.ai, Inc. and the openpilot / carrotpilot contributors:
+cluster_lanes.py; v36: cluster_ffsd_camera.py, cluster_ffsd_draw.py), MIT License, Copyright (c) 2018, Comma.ai, Inc. and the openpilot / carrotpilot contributors:
   Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation
   files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy,
   modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import numpy as np
@@ -137,9 +137,21 @@ def minutes_text(seconds: float) -> str:
     return f"{minutes}분" if minutes < 60 else f"{minutes // 60}시간 {minutes % 60}분"
 
 
-def arrival_text(seconds: float, now: float | None = None) -> str:
-    at = time.localtime((time.time() if now is None else now) + max(0.0, seconds))
-    return f"{at.tm_hour % 12 or 12}:{at.tm_min:02d}"
+def seconds_of_day() -> float | None:
+    """Of the local time. None while the clock is not set. On a Jetson, which has none, the comma's (jetson/ev6_jetson_hud.py)."""
+    at = time.localtime()
+    return at.tm_hour * 3600.0 + at.tm_min * 60.0 + at.tm_sec if at.tm_year >= 2025 else None
+
+
+clock = seconds_of_day
+
+
+def clock_text(later: float = 0.0, now: float | None = None) -> str:
+    now = clock() if now is None else now
+    if now is None:
+        return ""
+    minutes = int((now + max(0.0, later)) / 60.0) % 1440
+    return f"{minutes // 60 % 12 or 12}:{minutes % 60:02d}"
 
 
 TURN_LABELS = {
@@ -251,8 +263,12 @@ class Animator:
     curtain: tuple[float, float] = (0.0, 0.0)    # the same for the turn signal's
     target: tuple[int, str] | None = None
     target_a: float = 0.0
+    low: bool | None = None                      # something stands under our car: it moves up
+    low_a: float = 0.0
+    view: AutoView = field(default_factory=lambda: AutoView())
+    paints: Paints = field(default_factory=lambda: Paints())
 
-    def update(self, state, metric: bool, now: float) -> None:
+    def update(self, state, metric: bool, now: float, low: bool = False) -> None:
         # a pause (P or R screen, HUD restart) is no reason to run a second's worth of animation at once
         dt = 0.0 if self.last is None else min(0.3, max(0.0, now - self.last))
         first, self.last = self.last is None, now
@@ -270,6 +286,8 @@ class Animator:
         fade("lanes", guided_lanes(state) if self.turn_a > 0.0 or self.turn is not None else (), 0.3)
         lower = state.cruise_override_kph if state.cruise_kph is not None and state.cruise_display_state != "off" else None
         fade("target", None if lower is None else (shown_speed(lower, metric), (state.cruise_override_label or "").strip()), 0.25)
+        fade("low", low or None, 0.5)
+        self.paints.update(state, dt)
         blind = (state.left_blindspot, state.right_blindspot)
         near = tuple(getattr(state, "corner_blocked", None) or (False, False))
         self.side = tuple(approach(a, 1.0 if b else 0.4 if n else 0.0, dt or 1.0, 0.25)
@@ -284,31 +302,151 @@ def going(state) -> tuple[bool, bool]:
     return bool(state.left_signal or state.lane_change == "left"), bool(state.right_signal or state.lane_change == "right")
 
 
-# --- the road --------------------------------------------------------------------------------------------------------------
+# --- the camera (v36) ------------------------------------------------------------------------------------------------------
 # Metres: x to the right and y ahead of the model's origin (the device behind the windscreen), as modelV2 gives them.
-CENTER_X, HORIZON_Y = 960.0, 112.0
-EYE_UP = 7.0
+CENTER_X = 960.0
 REAR_M, FRONT_M = -3.2, 1.48                      # our car: 4.68 m from its rear to its front bumper
-EYE_BACK = 13.2                                    # the eye is so far behind our rear
-FOCAL = (370.0 - HORIZON_Y) * EYE_BACK / EYE_UP    # which puts our rear's lower edge at y 370
-EYE_Y = REAR_M - EYE_BACK
-NEAR_M, FAR_M = -7.4, 130.0
-FIELD_LEFT, FIELD_RIGHT, FIELD_FADE = 604.0, 1316.0, 118.0
-# even steps on the panel, not on the road
-_Z = 1.0 / np.linspace(1.0 / (NEAR_M - EYE_Y), 1.0 / (FAR_M - EYE_Y), 56)
-AHEAD_M = _Z + EYE_Y
+NEAR_M, FAR_M = -12.0, 130.0
+FIELD_LEFT, FIELD_RIGHT, FIELD_FADE = 604.0, 1316.0, 60.0
+FADE_FROM_M = 40.0
+FOCAL = 620.0
+BUMPER_SCALE = 77.7                               # px a metre has at our rear bumper from behind, twice as many as before v36
+CAR_SCALE = 0.9                                   # cars are drawn a little smaller than they are, from their rear on
+NOSE_M = REAR_M + (FRONT_M - REAR_M) * CAR_SCALE
+KIND_SCALE = {"moto": 1.05, "ped": 1.15}          # as big as they are they would hardly be seen
+TILT = math.radians(23.0)                         # the camera's own axis, from behind
+LEVEL = math.radians(36.0)                        # looking down more than this at our car, it begins to turn to that
+BUMPER_Y, HORIZON_Y = (408.0, 370.0), (46.0, 70.0)     # with nothing under our car, and with the arrival or an alert there
+HORIZON_UP, HORIZON_DOWN = (16.0, 2.0), 14.0      # what the speed makes of that, at most
+OVER = (0.14, math.radians(50.0)), (0.22, math.radians(47.0))      # at a stop: from high up
 
-ROAD = (22, 25, 31)
+STOP_KPH, STOP_AFTER_S = 1.0, 1.5
+GO_KPH, GO_AFTER_S, GO_AT_ONCE_KPH = 3.0, 0.4, 8.0
+STAY_S = 3.0                                      # after a change none for this long, unless we are clearly off already
+STOP_RATE, GO_RATE = 4.744 / 2.0, 4.744 / 1.8     # a critically damped spring is 95 % there after 4.744 / its rate
+SLOW_S = 2.5                                      # what speed and width ask for on the way
+SPEED_ZOOM = ((0.0, 0.82), (30.0, 0.90), (55.0, 1.0), (80.0, 1.14), (110.0, 1.35))
+WIDTH_ZOOM = ((3.5, 0.90), (7.0, 0.95), (10.5, 1.0), (14.0, 1.07), (17.5, 1.14))
+SPEED_PITCH = ((30.0, 3.0), (55.0, 0.0), (110.0, -4.0))
+YAW_DEG = 4.0                                     # to where the road or the turn signal goes
+BEND_GAIN, BEND_FREE, BEND_MOST = 1.7, math.radians(4.0), math.radians(40.0)     # into a bend it turns further
+
+
+def between_points(table, x: float) -> float:
+    return float(np.interp(x, *zip(*table)))
+
+
+class Eye:
+    """A camera that looks at our rear bumper, which is always on the row `bumper`. ln: the logarithm of its share of the usual
+    distance; pitch, yaw: how far down and to the right it looks, radians."""
+
+    def __init__(self, ln: float, pitch: float, yaw: float, bumper: float) -> None:
+        # From behind its axis always points as far down, whatever it looks at; the further down that is the more it turns to it
+        off = pitch - TILT if pitch <= LEVEL else (LEVEL - TILT) * (1.0 - float(smooth((pitch - LEVEL) / (math.pi / 2 - LEVEL))))
+        away = FOCAL / BUMPER_SCALE * math.exp(ln) / math.cos(off)
+        tilt = pitch - off
+        ct, st, cy, sy = math.cos(tilt), math.sin(tilt), math.cos(yaw), math.sin(yaw)
+        # right, ahead, up
+        self.place = np.array([-away * math.cos(pitch) * sy, REAR_M - away * math.cos(pitch) * cy, away * math.sin(pitch)])
+        self.axis, self.rise, self.across = np.array([sy * ct, cy * ct, -st]), np.array([sy * st, cy * st, ct]), np.array([cy, -sy, 0.0])
+        self.row = bumper - FOCAL * math.tan(off)
+        self.start = -float(self.axis @ self.place)
+        # the road under the panel's lower edge, and places on it that are even steps apart on the panel
+        lift = (self.row - H - 12.0) / FOCAL
+        reach = self.place[2] / max(1e-3, -(self.axis[2] + lift * self.rise[2]))
+        self.near = float(np.clip(self.place[1] + reach * (self.axis[1] + lift * self.rise[1]) - 1.0, NEAR_M, REAR_M))
+        self.rows = (1.0 / np.linspace(1.0 / self.deep(self.near), 1.0 / self.deep(FAR_M), 56) - self.start) / self.axis[1]
+
+    def deep(self, ahead):
+        """How far away the road in the middle is, along the way the camera looks."""
+        return np.maximum(self.start + self.axis[1] * np.asarray(ahead, float), 1.0)
+
+    def project(self, right, ahead, up=0.0) -> np.ndarray:
+        x, y, z = (np.asarray(v, float) - p for v, p in zip((right, ahead, up), self.place))
+        k = FOCAL / np.maximum(self.axis[0] * x + self.axis[1] * y + self.axis[2] * z, 1.0)
+        px = CENTER_X + k * (self.across[0] * x + self.across[1] * y)
+        py = self.row - k * (self.rise[0] * x + self.rise[1] * y + self.rise[2] * z)
+        return np.stack(np.broadcast_arrays(px, py), axis=-1)
+
+
+class AutoView:
+    """Where the camera stands: behind our car on the way, over it at a stop, further away the faster we drive and the wider the road is."""
+
+    def __init__(self) -> None:
+        self.stopped: bool | None = None
+        self.top = self.top_speed = 0.0
+        self.since, self.slow_for, self.go_for = STAY_S, 0.0, 0.0
+        self.slow: np.ndarray | None = None      # ln, pitch, yaw
+        self.bend = 0.0
+        self.last: float | None = None
+
+    def update(self, state, now: float, low: float) -> Eye:
+        dt = 0.0 if self.last is None else min(0.3, max(0.0, now - self.last))
+        self.last = now
+        kph = ego_kph(state)
+        if self.stopped is None:                 # the first speed decides, without a move
+            self.stopped = kph < STOP_KPH
+            self.top = float(self.stopped)
+        self.since += dt
+        self.slow_for = self.slow_for + dt if kph < STOP_KPH else 0.0
+        self.go_for = self.go_for + dt if kph > GO_KPH else 0.0
+        if (self.go_for >= GO_AFTER_S and (self.since >= STAY_S or kph > GO_AT_ONCE_KPH)) if self.stopped else \
+                (self.slow_for >= STOP_AFTER_S and self.since >= STAY_S):
+            self.stopped, self.since = not self.stopped, 0.0
+        target, rate = float(self.stopped), STOP_RATE if self.stopped else GO_RATE
+        away = self.top - target
+        push, fade = self.top_speed + rate * away, math.exp(-rate * dt)
+        self.top, self.top_speed = target + (away + push * dt) * fade, (self.top_speed - rate * push * dt) * fade
+
+        line = way(state.model_path)
+        aim = np.array([between_points(SPEED_ZOOM, kph) * between_points(WIDTH_ZOOM, road_width(state)),
+                        math.radians(between_points(SPEED_PITCH, kph)), math.radians(YAW_DEG) * road_bend(state, line)])
+        aim[0] = math.log(min(1.27, max(0.8, aim[0])))
+        self.slow = aim if self.slow is None else self.slow + (aim - self.slow) * (1.0 - math.exp(-dt / SLOW_S))
+        # slower than 8 km/h it stays as far round as it is, and at a stop it is straight again
+        turn, follow = (0.0, 1.0) if self.stopped else (bend_turn(state, line, kph), min(1.0, max(0.0, (kph - 8.0) / 8.0)))
+        self.bend += (turn - self.bend) * (1.0 - math.exp(-dt * follow / 0.7))
+
+        k = float(smooth(low))
+        bumper, horizon, up = (a + (b - a) * k for a, b in (BUMPER_Y, HORIZON_Y, HORIZON_UP))
+        most, usual, least = (min(LEVEL, TILT + math.atan((bumper - y) / FOCAL - math.tan(TILT))) for y in (horizon - up, horizon, horizon + HORIZON_DOWN))
+        drive = np.array([self.slow[0], min(most, max(least, usual + self.slow[1])), self.slow[2] + self.bend])
+        over = np.array([OVER[0][0] + (OVER[1][0] - OVER[0][0]) * k, OVER[0][1] + (OVER[1][1] - OVER[0][1]) * k, 0.0])
+        return Eye(*(drive + (over - drive) * min(1.0, max(0.0, self.top))), bumper)
+
+
+def road_width(state) -> float:
+    left, right = way(state.left_road_edge_points), way(state.right_road_edge_points)
+    if left is None or right is None:
+        return 10.5
+    wide = float(np.interp(10.0, *right) - np.interp(10.0, *left))
+    return wide if 2.0 < wide < 80.0 else 10.5
+
+
+def road_bend(state, line) -> float:
+    """-1 left .. 1 right: the turn signal, else the way that we drive."""
+    left, right = going(state)
+    if left != right:
+        return 1.0 if right else -1.0
+    return 0.0 if line is None or line[0][-1] < 30.0 else max(-1.0, min(1.0, float(np.interp(30.0, *line)) / 5.0))
+
+
+def bend_turn(state, line, kph: float) -> float:
+    if line is None or line[0][-1] < 4.0:
+        return 0.0
+    ahead = min(float(line[0][-1]), max(6.0, min(14.0, 1.6 * kph / 3.6)))
+    turn = math.atan2(float(np.interp(ahead, *line)), ahead)
+    share = 1.0
+    if state.lane_change:                        # which takes the way to the side where the road does not bend
+        share = min(1.0, max(0.0, (abs(math.degrees(turn)) - 12.0) / 8.0))
+    return math.copysign(max(0.0, min(BEND_MOST, BEND_GAIN * abs(turn)) - BEND_FREE), turn) * share
+
+
+# --- the road --------------------------------------------------------------------------------------------------------------
+ROAD, ROAD_ALPHA = (16, 17, 20), 0.55
 EDGE = (128, 114, 98)
-LINE = (226, 232, 240)
 PATHS = {"both": ((78, 168, 232), (46, 140, 218)), "steer": ((124, 240, 208), (72, 200, 160)),
          "hand": ((205, 212, 222), (150, 158, 170))}
-
-
-def project(right, ahead, up=0.0) -> np.ndarray:
-    z = np.maximum(np.asarray(ahead, float) - EYE_Y, 0.5)
-    right, z, up = np.broadcast_arrays(np.asarray(right, float), z, np.asarray(up, float))
-    return np.stack([CENTER_X + FOCAL * right / z, HORIZON_Y + FOCAL * (EYE_UP - up) / z], axis=-1)
 
 
 def side_fade(px) -> np.ndarray:
@@ -316,7 +454,49 @@ def side_fade(px) -> np.ndarray:
 
 
 def far_fade(ahead) -> np.ndarray:
-    return np.clip(1.0 - (np.asarray(ahead) - 26.0) / (FAR_M - 26.0), 0.0, 1.0) ** 1.7
+    return np.clip(1.0 - (np.asarray(ahead) - FADE_FROM_M) / (FAR_M - FADE_FROM_M), 0.0, 1.0) ** 1.2
+
+
+# What our car's own camera tells of the lines beside us (carState.leftLaneLine): tens 1 white, 2 yellow, 3 blue; ones 0 dashed, 1 solid,
+# 4, 5, 6 a double line whose inner one is solid, dashed, not known.
+WHITE_PAINT, YELLOW_PAINT, BLUE_PAINT = (232, 226, 216), (238, 172, 40), (70, 140, 255)
+PAINTS = {1: WHITE_PAINT, 2: YELLOW_PAINT, 3: BLUE_PAINT}
+PAINT_KEPT_S, PAINT_FADE_S = 2.0, 0.35
+
+
+class Paint(tuple):
+    """A colour as Carrot's screens know it, which also says what was told: they have no blue and no double lines."""
+    code = 0
+
+
+def lane_color(plain, code: int):
+    """Instead of cluster_route_replay.lane_color_from_code (plain): the same for a screen that does not know Paint."""
+    color = plain(code)
+    if not 10 <= code < 40:
+        return color
+    told = Paint(color or BLUE_PAINT)
+    told.code = code
+    return told
+
+
+class Paints:
+    """The colours of the two lines beside us and whether they are double, without flicker."""
+
+    def __init__(self) -> None:
+        self.colors = [np.array(WHITE_PAINT, float) for _ in range(2)]
+        self.codes, self.unknown = [10, 10], [0.0, 0.0]
+
+    def update(self, state, dt: float) -> None:
+        for mark in state.lanes:
+            if not abs(abs(mark.offset - state.ego_lane_offset) - 0.5) < 0.3 or mark.width != 7:
+                continue
+            i = int(mark.offset > state.ego_lane_offset)
+            code = getattr(mark.color, "code", 0)
+            self.unknown[i] = 0.0 if code else self.unknown[i] + dt
+            if code or self.unknown[i] > PAINT_KEPT_S:
+                self.codes[i] = code or 10
+        for i, code in enumerate(self.codes):
+            self.colors[i] += (np.array(PAINTS[code // 10], float) - self.colors[i]) * (1.0 - math.exp(-3.0 * dt / PAINT_FADE_S) if dt else 1.0)
 
 
 def way(points, shift: float = 0.0) -> tuple[np.ndarray, np.ndarray] | None:
@@ -354,38 +534,46 @@ def rgba(color, alpha) -> np.ndarray:
 Grid = tuple[np.ndarray, np.ndarray]   # rows x columns x 2 places on the panel, and their colours
 
 
-def ribbon(line, half_m: float, color, alpha: float, ahead: np.ndarray = AHEAD_M, thinnest: float = 0.8) -> Grid:
-    """A painted line: at least so many px to each side, thinner ones only get paler."""
-    y = ahead[ahead <= line[0][-1]]
-    x = np.interp(y, *line)
-    middle = project(x, y)
-    half = FOCAL * half_m / (y - EYE_Y)
+def ribbon(eye: Eye, line, half_m: float, color, alpha: float, ahead: np.ndarray | None = None, aside: float = 0.0,
+           thinnest: float = 0.6) -> Grid:
+    """A painted line, aside m to the right of the given one: at least so many px to each side, thinner ones only get paler."""
+    y = eye.rows if ahead is None else ahead
+    y = y[y <= line[0][-1]]
+    x, slope = np.interp(y, *line) + aside, np.interp(y + 0.5, *line) - np.interp(y - 0.5, *line)
+    middle, step = eye.project(x, y), eye.project(x + slope * 0.25, y + 0.25) - eye.project(x - slope * 0.25, y - 0.25)
+    across = np.stack([-step[:, 1], step[:, 0]], axis=1) / np.maximum(np.hypot(step[:, 0], step[:, 1]), 1e-6)[:, None]
+    long = np.hypot(1.0, slope)
+    edge = eye.project(x + half_m / long, y - half_m * slope / long) - middle
+    half = np.abs((edge * across).sum(axis=1))
     wide = np.maximum(half, thinnest)
-    points = np.repeat(middle[:, None], 2, axis=1)
-    points[:, 0, 0] -= wide
-    points[:, 1, 0] += wide
+    points = middle[:, None] + across[:, None] * wide[:, None, None] * np.array([1.0, -1.0])[:, None]
     seen = alpha * far_fade(y) * side_fade(middle[:, 0]) * np.sqrt(half / wide)
     return points, rgba(color, np.repeat(seen[:, None], 2, axis=1))
 
 
-def dashed(line, odometer_m: float) -> Grid:
-    """Strokes of 3 m every 8 m, which pass by as we drive: one ribbon that cannot be seen between them."""
-    end = min(float(line[0][-1]), 90.0)
-    starts = np.arange(NEAR_M - 3.0 - (odometer_m + NEAR_M - 3.0) % 8.0, end, 8.0)
-    a, b = np.clip(starts, NEAR_M, end), np.clip(starts + 3.0, NEAR_M, end)
-    points, colors = ribbon(line, 0.07, LINE, 0.80, (a[:, None] + (b - a)[:, None] * np.array([0.0, 0.0, 0.5, 1.0, 1.0])).reshape(-1))
+DASH_M, DASH_EVERY_M = 4.0, 6.4
+
+
+def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 0.0) -> Grid:
+    """Strokes which pass by as we drive: one ribbon that cannot be seen between them."""
+    end = min(float(line[0][-1]), 100.0)
+    first = eye.near - DASH_M
+    starts = np.arange(first - (odometer_m + first) % DASH_EVERY_M, end, DASH_EVERY_M)
+    a, b = np.clip(starts, eye.near, end), np.clip(starts + DASH_M, eye.near, end)
+    points, colors = ribbon(eye, line, 0.08, color, 0.92, (a[:, None] + (b - a)[:, None] * np.array([0.0, 0.0, 0.5, 1.0, 1.0])).reshape(-1), aside)
     colors[0::5, :, 3] = colors[4::5, :, 3] = 0.0
     return points, colors
 
 
-def between(left, right, color, alpha: float) -> Grid:
+def between(eye: Eye, left, right, color, alpha: float) -> Grid:
     """The ground between two lines."""
-    y = AHEAD_M[AHEAD_M <= min(left[0][-1], right[0][-1])]
-    a, b = project(np.interp(y, *left), y), project(np.interp(y, *right), y)
+    y = eye.rows[eye.rows <= min(left[0][-1], right[0][-1])]
+    a, b = eye.project(np.interp(y, *left), y), eye.project(np.interp(y, *right), y)
+    b[:, 0] = np.maximum(a[:, 0], b[:, 0])
     columns = np.linspace(FIELD_LEFT, FIELD_RIGHT, 13)[None]
-    px = np.concatenate([a[:, :1], np.clip(columns, a[:, :1], np.maximum(a[:, :1], b[:, :1])), b[:, :1]], axis=1)
-    points = np.stack([px, np.broadcast_to(a[:, 1:], px.shape)], axis=-1)
-    return points, rgba(color, alpha * side_fade(px) * far_fade(y)[:, None])
+    px = np.concatenate([a[:, :1], np.clip(columns, a[:, :1], b[:, :1]), b[:, :1]], axis=1)
+    py = a[:, 1:] + (b[:, 1:] - a[:, 1:]) * (px - a[:, :1]) / np.maximum(b[:, :1] - a[:, :1], 1e-6)
+    return np.stack([px, py], axis=-1), rgba(color, alpha * side_fade(px) * far_fade(y)[:, None])
 
 
 def path_kind(state) -> str:
@@ -394,30 +582,28 @@ def path_kind(state) -> str:
     return "both" if state.cruise_display_state == "engaged" else "steer"
 
 
-def path_grid(state, stop_m: float | None) -> Grid | None:
+def path_grid(eye: Eye, state, stop_m: float | None) -> Grid | None:
     line = way(state.model_path)
     if line is None:
         return None
-    end = min(float(line[0][-1]), 85.0 if stop_m is None else stop_m)
-    start = FRONT_M + 0.2
+    end = min(float(line[0][-1]), 95.0 if stop_m is None else max(9.0, stop_m))
+    start = NOSE_M - 0.3                                            # under our bonnet
     if end - start < 1.0:
         return None
-    y = start + (end - start) * np.linspace(0.0, 1.0, 36) ** 1.8
+    along = np.linspace(0.0, 1.0, 36) ** 1.8
+    y = start + (end - start) * along
     x = np.interp(y, *line)
-    across = np.array([-0.86, -0.78, -0.78, 0.78, 0.78, 0.86])       # its rails are brighter than what is between
-    light = np.array([0.0, 1.0, 0.55, 0.55, 1.0, 0.0])
-    points = project(x[:, None] + across, y[:, None])
+    points = eye.project(x[:, None] + np.array([-0.79, -0.75, 0.75, 0.79]), y[:, None])
     near, far = PATHS[path_kind(state)]
-    k = np.linspace(0.0, 1.0, len(y))[:, None, None]
+    k = smooth((y - 2.6) / 5.4)[:, None, None]
     colors = np.empty((*points.shape[:2], 4))
     colors[..., :3] = np.asarray(near, float) * (1.0 - k) + np.asarray(far, float) * k
-    seen = smooth((y - start) / 1.5) * np.clip((end - y) / max(2.0, (end - start) * 0.35), 0.0, 1.0) ** 0.8
-    alpha = 0.85 if path_kind(state) != "hand" else 0.34
-    colors[..., 3] = 255.0 * alpha * seen[:, None] * light * side_fade(points[..., 0])
+    alpha = (0.92 if path_kind(state) != "hand" else 0.40) * (1.0 - smooth((along - 0.05) / 0.95)) ** 0.8
+    colors[..., 3] = 255.0 * alpha[:, None] * np.array([0.0, 1.0, 1.0, 0.0]) * side_fade(points[..., 0])
     return points, colors
 
 
-def road_grids(state, odometer_m: float, stop_m: float | None) -> list[Grid]:
+def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None) -> list[Grid]:
     """The ground from the bottom to the top layer. Nothing here is guessed: a line the model does not see is not drawn."""
     lane = max(2.4, min(4.6, state.lane_width_m or 3.5))
     lines = []
@@ -425,22 +611,29 @@ def road_grids(state, odometer_m: float, stop_m: float | None) -> list[Grid]:
         if mark.visible:
             line = way(mark.model_points, mark.model_lateral_shift_m) if mark.model_points else level(mark.offset * lane)
             if line is not None:
-                lines.append((line, mark.style))
+                lines.append((line, mark))
     lines.sort(key=lambda item: float(np.interp(8.0, *item[0])))
     left = way(state.left_road_edge_points, state.left_road_edge_lateral_shift_m or 0.0)
     right = way(state.right_road_edge_points, state.right_road_edge_lateral_shift_m or 0.0)
     out = []
     a, b = left or (lines[0][0] if lines else None), right or (lines[-1][0] if lines else None)
     if a is not None and b is not None:
-        out.append(between(a, b, ROAD, 0.85))
-    out.extend(ribbon(edge, 0.09, EDGE, 0.55) for edge in (left, right) if edge is not None)
-    for line, style in lines:
-        if style == "solid":
-            out.append(ribbon(line, 0.07, LINE, 0.80))
+        out.append(between(eye, a, b, ROAD, ROAD_ALPHA))
+    out.extend(ribbon(eye, edge, 0.09, EDGE, 0.5) for edge in (left, right) if edge is not None)
+    for line, mark in lines:
+        ours = mark.width == 7                                       # the lines beside us, which our car's camera tells of
+        side = int(mark.offset > state.ego_lane_offset)
+        color, kind = (paints.colors[side], paints.codes[side] % 10) if ours else (WHITE_PAINT, 0)
+        inner = -0.15 if side else 0.15
+        if ours and kind in (4, 5, 6):
+            out.append(ribbon(eye, line, 0.06, color, 0.95, aside=-inner))
+            out.append(dashed(eye, line, odometer_m, color, inner) if kind == 5 else ribbon(eye, line, 0.06, color, 0.95, aside=inner))
+        elif mark.style == "solid":
+            out.append(ribbon(eye, line, 0.06, color, 0.95))
         else:
-            out.append(dashed(line, odometer_m))
+            out.append(dashed(eye, line, odometer_m, color))
     # Road marks (crosswalk, stop line, arrows) found by a Jetson belong here, above the lines and below the path.
-    path = path_grid(state, stop_m)
+    path = path_grid(eye, state, stop_m)
     if path is not None:
         out.append(path)
     return [grid for grid in out if len(grid[0]) >= 2]
@@ -454,6 +647,12 @@ def rear_of(longitudinal_m: float, lateral_m: float) -> float:
         return ahead
     beside = float(np.interp(longitudinal_m, [-4.5, 0.5, 7.0], [REAR_M - 5.2, REAR_M, 7.0 + FRONT_M]))
     return ahead + (beside - ahead) * float(smooth((abs(lateral_m) - 1.7) / 0.9))
+
+
+def drawn(box, middle: float) -> tuple[float, tuple[float, float, float]]:
+    """Where the middle of a road user is drawn and how large, its rear end being where it is."""
+    scale = KIND_SCALE.get(getattr(box, "kind", ""), CAR_SCALE)
+    return middle - box.length_m * 0.5 * (1.0 - scale), (box.width_m * scale, box.length_m * scale, box.height_m * scale)
 
 
 class Other:

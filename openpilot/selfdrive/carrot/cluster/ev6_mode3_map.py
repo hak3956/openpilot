@@ -304,7 +304,8 @@ def route_ahead(car: CarOnMap, route: np.ndarray, end_m: float = 620.0, off_m: f
     return np.stack([np.convolve(wide[:, k], ROUND, "valid") for k in (0, 1)], axis=1)
 # --- how it looks -----------------------------------------------------------------------------------------------------------
 CX, CY = 1650.0, 396.0             # the car on the panel
-EYE_M, RISE, TOP, TOP_FADE = 170.0, 240.0, 194.0, 26.0   # the map leans: seen from so far behind the car, below the next turn
+EYE_M, SCALE = 135.0, 1.7           # the map leans: seen from so far behind the car; px a metre has there (v36: closer than before)
+RISE, TOP, TOP_FADE = (400.0, 250.0), (84.0, 184.0), (40.0, 26.0)     # how high it goes: alone, and below the next turn
 ROAD_RGB, ROUTE_RGB, GROUND_RGB = (206, 216, 232), (92, 170, 255), (6, 9, 15)
 
 
@@ -313,12 +314,14 @@ def smoothstep(x):
     return x * x * (3.0 - 2.0 * x)
 
 
-def on_panel(ahead: np.ndarray, right: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Points on the panel, how large things are there (1 at the car) and how much of them is seen."""
+def on_panel(ahead: np.ndarray, right: np.ndarray, low: float = 1.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Points on the panel, how large things are there (1 at the car) and how much of them is seen.
+    low: 1 below a turn, 0 with the whole height."""
+    rise, top, fade = (a + (b - a) * low for a, b in (RISE, TOP, TOP_FADE))
     size = EYE_M / np.maximum(EYE_M + ahead, 20.0)
-    x, y = CX + right * size * 1.35, CY - (1.0 - size) * RISE
-    seen = ((1.0 - smoothstep((ahead - 230.0) / 260.0)) * smoothstep((y - TOP) / TOP_FADE) * smoothstep((ahead + 34.0) / 30.0)
-            * (1.0 - smoothstep((np.abs(x - CX) - 120.0) / 80.0)))
+    x, y = CX + right * size * SCALE, CY - (1.0 - size) * rise
+    seen = ((1.0 - smoothstep((ahead - 230.0) / 260.0)) * smoothstep((y - top) / fade) * smoothstep((ahead + 34.0) / 30.0)
+            * (1.0 - smoothstep((np.abs(x - CX) - 150.0) / 105.0)))
     return np.stack([x, y], axis=1), size, seen
 
 
@@ -342,7 +345,7 @@ class View:
     flat = CarOnMap.flat
 
 
-def road_triangles(car, roads: Roads, alpha: float) -> tuple[np.ndarray, np.ndarray] | None:
+def road_triangles(car, roads: Roads, alpha: float, low: float = 1.0) -> tuple[np.ndarray, np.ndarray] | None:
     """The corners of all triangles and their colours."""
     if not len(roads.first):
         return None
@@ -351,16 +354,16 @@ def road_triangles(car, roads: Roads, alpha: float) -> tuple[np.ndarray, np.ndar
     first = roads.first[near[roads.first] | near[roads.first + 1]]
     if not len(first):
         return None
-    points, size, seen = on_panel(ahead, right)
+    points, size, seen = on_panel(ahead, right, low)
     first = first[(seen[first] > 0.0) | (seen[first + 1] > 0.0)]
     if not len(first):
         return None
     # the road's own right-hand side as it looks there, a metre of it
     s, k = math.sin(car.heading), math.cos(car.heading)
     nx, ny = roads.normals.T
-    side = on_panel(ahead + nx * s - ny * k, right + nx * k + ny * s)[0] - points
+    side = on_panel(ahead + nx * s - ny * k, right + nx * k + ny * s, low)[0] - points
     side /= np.maximum(np.hypot(side[:, 0], side[:, 1]), 1e-6)[:, None]
-    side *= (roads.widths * np.clip(size * 1.25, 0.35, 2.0) * 0.5)[:, None]
+    side *= (roads.widths * np.clip(size * 1.6, 0.4, 2.5) * 0.5)[:, None]
     a, b = points - side, points + side
     ground = np.asarray(GROUND_RGB, float)      # mixed here, not by the GPU: no knots at the crossings
     paint = np.empty((len(points), 4))
@@ -371,16 +374,16 @@ def road_triangles(car, roads: Roads, alpha: float) -> tuple[np.ndarray, np.ndar
     return corners, paint[np.stack([first, first, then, first, then, then], axis=1).reshape(-1)]
 
 
-def route_grids(car, route: np.ndarray, alpha: float) -> list:
+def route_grids(car, route: np.ndarray, alpha: float, low: float = 1.0) -> list:
     line = route_ahead(car, route)
     if line is None:
         return []
-    points, size, seen = on_panel(line[:, 0], line[:, 1])
+    points, size, seen = on_panel(line[:, 0], line[:, 1], low)
     last = int(np.count_nonzero(np.cumsum(seen <= 0.0) == 0))
     if last < 2:
         return []
     points, size, seen = points[:last], np.clip(size[:last], 0.3, 2.0), seen[:last] * alpha
-    return [band(points, 9.0 * size, ROUTE_RGB, 0.22 * seen), band(points, 5.0 * size, ROUTE_RGB, seen)]
+    return [band(points, 13.0 * size, ROUTE_RGB, 0.22 * seen), band(points, 7.5 * size, ROUTE_RGB, seen)]
 
 
 # --- the drawing program's side ------------------------------------------------------------------------------------------------

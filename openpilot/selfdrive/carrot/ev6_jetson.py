@@ -55,9 +55,11 @@ class Sender:
       self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists()}
     self.sm.update(0)
     p = self.position(self.sm)
+    at = time.localtime()                 # v36: the Jetson has neither a clock nor the time zone; seconds of the day
+    clock = at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec if at.tm_year >= 2025 else None
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
-            "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False)}
+            "clock": clock, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False)}
 
 
 _sender: Sender | None = None
