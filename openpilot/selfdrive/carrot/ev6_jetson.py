@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import io
 import json
 import math
 import os
@@ -84,6 +85,69 @@ def extras() -> dict:
     print(f"ev6_jetson: nothing sent for a while: {exc!r}", file=sys.stderr, flush=True)
     _on, _look_at = False, now + 60.0
     return {}
+
+
+# --- the small road picture (v35) ---------------------------------------------------------------------------------------------
+class Picture:
+  """The road picture for the HUD, 384 x 240, for a network to look at as well. Carrot's own takes single points and packs them so hard
+  that dark cars melt into the road. Here each point is the mean of its place, and what is thrown away is the same for coarse and
+  fine, which costs less for as much to be found. As large as Carrot's HUD takes it (MOST), coarser when there is more to see."""
+  SIZE, MOST = (384, 240), 20 * 1024
+  STEPS = (4, 6), (6, 8), (8, 10), (11, 14), (16, 20), (24, 30), (36, 44), (60, 70)   # how coarse brightness and colour become, of 255
+
+  def __init__(self) -> None:
+    self.step = 1
+
+  def small(self, frame):
+    import numpy as np
+    from PIL import Image
+    wide, high = self.SIZE
+    raw = np.frombuffer(frame.data, np.uint8)
+    light = raw[:frame.uv_offset].reshape(-1, frame.stride)[:frame.height, :frame.width]
+    color = raw[frame.uv_offset:frame.uv_offset + frame.height // 2 * frame.stride].reshape(-1, frame.stride)
+    rows = np.arange(high // 2) * (frame.height // 2) // (high // 2)
+    columns = np.arange(wide // 2) * (frame.width // 2) // (wide // 2) * 2
+    parts = [Image.fromarray(light).resize(self.SIZE, Image.Resampling.BOX)]
+    parts += [Image.fromarray(color[np.ix_(rows, columns + k)]).resize(self.SIZE, Image.Resampling.NEAREST) for k in (0, 1)]
+    return Image.merge("YCbCr", parts)
+
+  def jpeg(self, frame) -> bytes | None:
+    """None: there is too much to see in this one"""
+    image = self.small(frame)
+    while True:
+      out = io.BytesIO()
+      image.save(out, format="JPEG", qtables=[[v] * 64 for v in self.STEPS[self.step]])
+      size = out.tell()
+      if size <= self.MOST:
+        if size < .6 * self.MOST and self.step > 0:
+          self.step -= 1               # the next one
+        return out.getvalue()
+      if self.step == len(self.STEPS) - 1:
+        return None
+      self.step += 1
+
+
+_picture: Picture | None = None
+_picture_at = -math.inf
+
+
+def road_picture(name: str, frame, plain) -> bytes:
+  """For Carrot's tools/jetlink/hud_camera.py: a better one while the Jetson looks for cars in it, else plain(frame). Runs in its process
+  for the previews, away from the driving model."""
+  global _picture, _picture_at
+  if name != "road":
+    return plain(frame)
+  now = time.monotonic()
+  try:
+    if now >= _picture_at:
+      _picture_at = now + 5.0
+      _picture = (_picture or Picture()) if ON.exists() and CARS_ON.exists() else None
+    if _picture is not None:
+      return _picture.jpeg(frame) or plain(frame)
+  except Exception as exc:
+    print(f"ev6_jetson: the plain road picture for a while: {exc!r}", file=sys.stderr, flush=True)
+    _picture, _picture_at = None, now + 60.0
+  return plain(frame)
 
 
 # --- now and then while parked (ev6_ha_bridge.py) -----------------------------------------------------------------------------

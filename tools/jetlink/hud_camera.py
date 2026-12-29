@@ -71,6 +71,7 @@ class CameraPublisher:
     from msgq.visionipc import VisionIpcClient, VisionStreamType
     from openpilot.common.display_scheduling import DisplayScheduler
     from openpilot.common.params import Params
+    from openpilot.selfdrive.carrot.ev6_jetson import road_picture  # EV6 HUD sync v35
     # JPEG and VisionIPC run outside the inference owner's GIL. A low-priority
     # Python thread can otherwise hold that GIL while it is descheduled.
     ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0)
@@ -93,7 +94,7 @@ class CameraPublisher:
             result[name] = {'width': WIDTH, 'height': HEIGHT, 'frame': client.frame_id,
                             'time': time.monotonic(),
                             'source_width': int(frame.width), 'source_height': int(frame.height),
-                            'capture_time': client.timestamp_eof / 1e9, 'jpeg': base64.b64encode(jpeg_preview(preview_nv12(frame))).decode()}
+                            'capture_time': client.timestamp_eof / 1e9, 'jpeg': base64.b64encode(road_picture(name, frame, lambda f: jpeg_preview(preview_nv12(f)))).decode()}
         except Exception:
           continue  # Missing previews never affect inference or vehicle state.
       temporary = path.with_suffix('.tmp')
