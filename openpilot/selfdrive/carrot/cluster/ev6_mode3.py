@@ -667,7 +667,48 @@ class Other:
         self.body_color = (255, 255, 255) if box is None else box.body_color
 
 
-def joined(vehicles: list, found: list, sizes: dict) -> list:
+class Kinds:
+    """v37: what the picture has shown of those that the car's own sensors follow. A bus right before us fills the picture, and is found only now and
+    then (in the EV6, 4 m behind one: not for 0.7 s and more, again and again). While the sensors follow the same one it stays a truck."""
+    NEAR_M = 10.0             # so near it is kept as long as it is followed,
+    KEPT_S, LOST_S = 10.0, 0.5   # farther off so long; and so long it may be missing altogether
+    CAR_S = 1.0               # so long the picture must show somebody else
+
+    def __init__(self) -> None:
+        self.known: list[dict] = []
+
+    def update(self, now: float, seen: list) -> list:
+        """seen: (its rear end ahead, to the right, the kind that the picture shows now or None) each; what each is drawn as, or None"""
+        pairs = sorted((abs(rear - one["rear"]) + 2.0 * abs(right - one["right"]), i, k) for i, (rear, right, _) in enumerate(seen)
+                       for k, one in enumerate(self.known) if abs(rear - one["rear"]) < 2.0 and abs(right - one["right"]) < 1.0)
+        met, taken = {}, set()
+        for _, i, k in pairs:
+            if i not in met and k not in taken:
+                met[i] = self.known[k]
+                taken.add(k)
+        out = []
+        for i, (rear, right, kind) in enumerate(seen):
+            one = met.get(i)
+            if one is None:
+                if kind != "truck":
+                    out.append(kind)
+                    continue
+                one = dict(shown=now, car=None)
+                self.known.append(one)
+            one.update(rear=rear, right=right, at=now)
+            if kind == "truck" or kind is None and rear < self.NEAR_M:
+                one["shown"] = now
+            one["car"] = None if kind in (None, "truck") else now if one["car"] is None else one["car"]
+            if one["car"] is not None and now - one["car"] >= self.CAR_S or now - one["shown"] > self.KEPT_S:
+                self.known.remove(one)
+                out.append(kind)
+            else:
+                out.append("truck")
+        self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.LOST_S]
+        return out
+
+
+def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0) -> list:
     """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
     keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""
     near = []
@@ -682,13 +723,15 @@ def joined(vehicles: list, found: list, sizes: dict) -> list:
         if i not in pairs and k not in taken:
             pairs[i] = k
             taken.add(k)
+    shown = [found[pairs[i]]["kind"] if i in pairs else None for i in range(len(vehicles))]
+    if kinds is not None:
+        shown = kinds.update(now, [(middle - box.length_m * 0.5, right, kind) for (box, middle, right), kind in zip(vehicles, shown)])
     out = []
-    for i, (box, middle, right) in enumerate(vehicles):
-        one = found[pairs[i]] if i in pairs else None
-        if one is None or one["kind"] == "car":
+    for (box, middle, right), kind in zip(vehicles, shown):
+        if kind in (None, "car"):
             out.append((box, middle, right))
         else:
-            other = Other(one["kind"], sizes[one["kind"]], (box.forward_x, box.forward_y), box)
+            other = Other(kind, sizes[kind], (box.forward_x, box.forward_y), box)
             out.append((other, middle + (other.length_m - box.length_m) * 0.5, right))
     for k, one in enumerate(found):
         if k in taken:

@@ -133,6 +133,7 @@ class Screen:
         self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
         self.map_retry = -math.inf
         self.clay = clay_model()
+        self.kinds = M.Kinds()                        # v37
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.target = rl.load_render_texture(int(M.W) * SCALE, int(M.H) * SCALE)
         if not self.target.id:
@@ -336,10 +337,10 @@ class Screen:
                 print(f"EV6 cars: switched off, {exc!r}", flush=True)
                 others.stop()
                 cr.EV6_OTHERS = None
-        if found:
+        if found or self.kinds.known:
             if self.others is None:
                 self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
-            out = M.joined(out, found, SIZES)
+            out = M.joined(out, found or [], SIZES, self.kinds, time.monotonic())
         return sorted(out, key=lambda item: -item[1])
 
     @staticmethod
