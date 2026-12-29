@@ -190,6 +190,8 @@ class SnapshotBuilder:
       eyes = self.eyes.sample()
       if eyes:
         record['dm_eyes'] = eyes
+    from openpilot.selfdrive.carrot.ev6_jetson import extras  # EV6 HUD sync v30
+    record.update(extras())
     return encode_snapshot(record)
 
 

@@ -619,8 +619,15 @@ def read_forever() -> None:
         except OSError:
             pass
         os.nice(19)
-    import openpilot.cereal.messaging as messaging
-    from openpilot.selfdrive.navigation.helpers import navigation_position
+    remote = os.environ.get("EV6_MAP_REMOTE")
+    if remote:                       # v30, on a Jetson: from what the comma sends
+        sys.path.insert(0, remote)
+        from ev6_jetson_hud import map_source
+        sm, navigation_position = map_source(SERVICES)
+    else:
+        import openpilot.cereal.messaging as messaging
+        from openpilot.selfdrive.navigation.helpers import navigation_position
+        sm = messaging.SubMaster(list(SERVICES))
     from openpilot.selfdrive.navigation.pmtiles import PMTiles
     from openpilot.selfdrive.navigation.vector_tile import decode_roads
 
@@ -628,7 +635,6 @@ def read_forever() -> None:
         pickle.dump(message, out, pickle.HIGHEST_PROTOCOL)
         out.flush()
 
-    sm = messaging.SubMaster(list(SERVICES))
     reader = Reader(PMTiles(FileSource(MAP_FILE)), decode_roads, navigation_position, tell)
     while True:
         started = time.monotonic()

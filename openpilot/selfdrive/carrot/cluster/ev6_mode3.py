@@ -220,9 +220,10 @@ def guided_lanes(state) -> tuple[Lane, ...]:
 # --- what fades ----------------------------------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Extras:
-    """Only the comma has these."""
+    """Only the comma has the first two; host: on a Jetson its temperature, a text and a colour."""
     battery_percent: float | None = None
     outside_c: float | None = None
+    host: tuple | None = None
 
 
 def approach(value: float, target: float, dt: float, seconds: float) -> float:

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""EV6 HUD patch v30, on the comma: puts the EV6 HUD on a Jetson that has the panel, and sends it what only the comma knows.
+
+Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jetson/on. Then
+- the display snapshot that goes to the Jetson anyway also has the battery %, the position (for the map and the weather) and which of
+  them are switched off (extras(), called by tools/jetlink/hud_protocol.py);
+- while the car is parked, ev6_ha_bridge.py starts `auto` now and then: it installs or updates the package on the Jetson over SSH.
+  The HUD that is running goes on; the new one is used from the next power-on of the Jetson.
+
+usage: python3 ev6_jetson.py key       this comma's public key, as the setup.json for the Jetson's card
+                             install [address] [--now]   install at once; --now restarts the HUD (only while parked)
+                             status [address] | on | off | remove [address] | forget (after the card was written again)
+"""
+from __future__ import annotations
+
+import hashlib
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import time
+
+HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
+ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
+PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
+SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
+BATTERY_OFF, WEATHER_OFF, MAP_OFF = Path("/data/ev6_battery_off"), Path("/data/ev6_weather_off"), Path("/data/ev6_map_off")
+REMOTE_HOST = "/opt/carrot-jetlink/ev6/current/host.py"
+PARKED_S, AGAIN_S, LATER_S = 20.0, 60.0, 1800.0
+
+
+class Problem(Exception):
+  """For the person at the keyboard."""
+
+
+# --- sent along with the display snapshot -------------------------------------------------------------------------------------
+class Sender:
+  def __init__(self, messaging, position, soc) -> None:
+    self.sm = messaging.SubMaster(["carrotMan", "gpsLocation", "gpsLocationExternal"])
+    self.position, self.soc = position, soc
+    self.look_at, self.flags = -math.inf, {}
+
+  def value(self, now: float) -> dict:
+    if now >= self.look_at:
+      self.look_at = now + 2.0
+      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists()}
+    self.sm.update(0)
+    p = self.position(self.sm)
+    place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
+    return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
+            "map": self.flags["map"], "weather": self.flags["weather"]}
+
+
+_sender: Sender | None = None
+_look_at = -math.inf
+_on = False
+
+
+def extras() -> dict:
+  """{"ev6": ...} for the snapshot, {} while this is not in use. Never an exception: the snapshot must go out."""
+  global _sender, _look_at, _on
+  now = time.monotonic()
+  try:
+    if now >= _look_at:
+      _look_at = now + 5.0
+      _on = ON.exists()
+    if not _on:
+      return {}
+    if _sender is None:
+      from openpilot.cereal import messaging
+      from openpilot.selfdrive.carrot.ev6_ha_bridge import SocReader
+      from openpilot.selfdrive.navigation.helpers import navigation_position
+      _sender = Sender(messaging, navigation_position, SocReader())
+    return {"ev6": _sender.value(now)}
+  except Exception as exc:
+    print(f"ev6_jetson: nothing sent for a while: {exc!r}", file=sys.stderr, flush=True)
+    _on, _look_at = False, now + 60.0
+    return {}
+
+
+# --- now and then while parked (ev6_ha_bridge.py) -----------------------------------------------------------------------------
+class Watch:
+  def __init__(self) -> None:
+    self.process: subprocess.Popen | None = None
+    self.parked_since: float | None = None
+    self.next = -math.inf
+
+  def tick(self, parked: bool, now: float) -> None:
+    if not parked:
+      self.parked_since = None
+      if self.process is not None:
+        self.process.kill()          # a package or a file counts on the Jetson only when it is there as a whole
+        self.process.wait()
+        self.process = None
+      return
+    if self.parked_since is None:
+      self.parked_since = now
+    if self.process is not None:
+      result = self.process.poll()
+      if result is not None:
+        self.process, self.next = None, now + (LATER_S if result == 0 else AGAIN_S)
+    elif now - self.parked_since >= PARKED_S and now >= self.next:
+      self.next = now + AGAIN_S
+      if ON.exists() and KEY.exists() and PACKAGE.exists():
+        root = str(Path(__file__).resolve().parents[3])
+        self.process = subprocess.Popen(["nice", "-n", "19", sys.executable, str(Path(__file__).resolve()), "auto"], cwd=root,
+                                        env={**os.environ, "PYTHONPATH": root}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+# --- the way to the Jetson ----------------------------------------------------------------------------------------------------
+def make_key() -> str:
+  HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+  if not KEY.exists():
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ev6-comma", "-f", str(KEY)], check=True)
+  return KEY.with_suffix(".pub").read_text().strip()
+
+
+def find_address(given: str | None) -> str:
+  if given:
+    try:
+      return str(ipaddress.ip_address(given))
+    except ValueError:
+      raise Problem(f"주소가 올바르지 않습니다: {given}") from None
+  from openpilot.common.jetlink_status import diagnostics
+  found = diagnostics() or {}
+  if found.get("label") != "jetSON" or not found.get("addresses"):
+    raise Problem("젯슨의 Wi-Fi 주소를 모릅니다. 젯슨이 콤마에 연결되어 있고 콤마와 같은 Wi-Fi 에 있는지 확인하거나, 주소를 직접 적어 주세요.")
+  return found["addresses"][0]
+
+
+def ssh(address: str, command: str, stdin=subprocess.DEVNULL, timeout: float = 60.0) -> str:
+  if not KEY.exists():
+    raise Problem("콤마의 키가 없습니다. 먼저 `key` 를 실행해 젯슨에 등록하세요.")
+  try:
+    result = subprocess.run(
+      ["ssh", "-i", str(KEY), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6",
+       "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={KNOWN}", "-o", "HostKeyAlias=ev6-jetson",
+       "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3", f"jetlink@{address}", command],
+      stdin=stdin, capture_output=True, text=True, timeout=timeout)
+  except subprocess.TimeoutExpired:
+    raise Problem("젯슨이 응답하지 않습니다.") from None
+  except FileNotFoundError:
+    raise Problem("이 콤마에는 ssh 프로그램이 없습니다.") from None
+  if result.returncode == 255:
+    text = result.stderr.strip()
+    if "IDENTIFICATION HAS CHANGED" in text or "Host key verification failed" in text:
+      raise Problem("전에 알던 젯슨이 아닙니다. 카드를 새로 기록했다면 `forget` 을 실행한 뒤 다시 하세요.")
+    if "Permission denied" in text:
+      raise Problem("젯슨에 이 콤마의 키가 등록되어 있지 않습니다. `key` 가 보여 주는 내용으로 setup.json 을 만드세요.")
+    raise Problem("젯슨에 연결하지 못했습니다: " + text[-300:])
+  if result.returncode:
+    raise Problem("젯슨에서 실패했습니다: " + (last_json(result.stdout).get("error") or result.stderr.strip()[-300:] or f"코드 {result.returncode}"))
+  return result.stdout
+
+
+def last_json(text: str) -> dict:
+  try:
+    value = json.loads(text.strip().splitlines()[-1])
+    return value if isinstance(value, dict) else {}
+  except (ValueError, IndexError):
+    return {}
+
+
+def remote(address: str, arguments: str, **more) -> dict:
+  return last_json(ssh(address, f"sudo -n /usr/bin/python3 {REMOTE_HOST} {arguments}", **more))
+
+
+def state_of(address: str) -> dict:
+  return last_json(ssh(address, f"if [ -f {REMOTE_HOST} ]; then sudo -n /usr/bin/python3 {REMOTE_HOST} status; else echo '{{}}'; fi"))
+
+
+def digest(path: Path) -> str:
+  value = hashlib.sha256()
+  with path.open("rb") as source:
+    while block := source.read(1 << 20):
+      value.update(block)
+  return value.hexdigest()
+
+
+INSTALL = ("umask 077; d=$(mktemp -d) && cat > $d/package && tar -xzf $d/package -C $d host.py && "
+           "sudo -n /usr/bin/python3 $d/host.py install $d/package; r=$?; rm -rf $d; exit $r")
+
+
+def bring_up_to_date(address: str) -> tuple[dict, list[str]]:
+  """Package first, then the photo and the map. (the state after it, what was sent)"""
+  if not PACKAGE.exists():
+    raise Problem("이 버전에는 젯슨용 HUD 묶음이 없습니다. 당근이 바뀐 직후일 수 있으니 나중에 업데이트하세요.")
+  state, sent = state_of(address), []
+  if state.get("package") != digest(PACKAGE)[:16]:
+    with PACKAGE.open("rb") as source:
+      state = last_json(ssh(address, INSTALL, stdin=source, timeout=300.0))
+    sent.append("HUD")
+  for name, path in SEND.items():
+    if not path.is_file() or not path.stat().st_size:
+      continue
+    size, there = path.stat().st_size, state.get("files", {}).get(name)
+    sha256 = digest(path)
+    if there == [size, sha256]:
+      continue
+    with path.open("rb") as source:
+      state = remote(address, f"put {name} {size} {sha256}", stdin=source, timeout=1200.0)
+    sent.append(name)
+  return state, sent
+
+
+def parked_now() -> bool:
+  """Off, or in P and standing still."""
+  from openpilot.cereal import messaging
+  sm = messaging.SubMaster(["deviceState", "carState"])
+  end = time.monotonic() + 3.0
+  while time.monotonic() < end:
+    sm.update(200)
+    if sm.recv_frame["deviceState"] > 0 and (not sm["deviceState"].started or sm.recv_frame["carState"] > 0):
+      break
+  if sm.recv_frame["deviceState"] == 0:
+    return False
+  cs = sm["carState"]
+  return not sm["deviceState"].started or (sm.recv_frame["carState"] > 0 and str(cs.gearShifter) == "park" and abs(cs.vEgo) < 0.1)
+
+
+def describe(state: dict) -> str:
+  if not state.get("package"):
+    return "젯슨에 EV6 HUD 가 설치되어 있지 않습니다."
+  lines = [f"설치됨: 묶음 {state['package']}, 당근 젯슨 버전 {str(state.get('release'))[:10]}"]
+  if not state.get("fits"):
+    lines.append("이 당근 버전용 HUD 가 묶음에 없습니다 → 순정 HUD 로 표시됩니다.")
+  running = state.get("running") or {}
+  if running:
+    lines.append("지금 화면: " + ("EV6 HUD" if running.get("shown") == "ev6" else f"순정 HUD ({running.get('reason')})"))
+  files = state.get("files", {})
+  lines.append(f"주차 사진: {'있음' if 'park_car.png' in files else '없음'}, 지도: {'있음' if 'kr-roads.pmtiles' in files else '없음'}")
+  return "\n".join(lines)
+
+
+def note(value: dict) -> None:
+  HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+  temporary = LAST.with_suffix(".tmp")
+  temporary.write_text(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), **value}, ensure_ascii=False))
+  os.replace(temporary, LAST)
+
+
+def run(arguments: list[str]) -> int:
+  action = arguments[0] if arguments else ""
+  options = [a for a in arguments[1:] if a.startswith("--")]
+  given = next((a for a in arguments[1:] if not a.startswith("--")), None)
+  if action == "key":
+    print("젯슨 카드(또는 SSD)의 CARROTSETUP 드라이브에 아래 한 줄을 setup.json 으로 저장하세요:\n")
+    print(json.dumps({"ssh_public_keys": [make_key()]}))
+    print("\nPC 에서도 접속하려면 PC 의 공개키를 목록에 함께 넣어야 합니다. 새 목록이 이전 목록을 대신합니다.")
+  elif action == "on":
+    make_key()
+    ON.touch()
+    print("켰습니다. 주차 중에 젯슨과 연결되면 자동으로 설치·업데이트합니다.")
+  elif action == "off":
+    ON.unlink(missing_ok=True)
+    print("껐습니다. 젯슨에 설치된 것은 그대로입니다 (지우려면 remove).")
+  elif action == "forget":
+    KNOWN.unlink(missing_ok=True)
+    print("다음 연결 때 젯슨을 새로 기억합니다.")
+  elif action == "auto":
+    state, sent = bring_up_to_date(find_address(None))
+    note({"sent": sent, "state": state})
+  elif action == "install":
+    if not parked_now():
+      raise Problem("주차(P) 상태에서만 할 수 있습니다.")
+    make_key()
+    ON.touch()
+    address = find_address(given)
+    state, sent = bring_up_to_date(address)
+    note({"sent": sent, "state": state})
+    print("보낸 것: " + (", ".join(sent) or "없음 (이미 최신)"))
+    if "--now" in options:
+      if not parked_now():
+        raise Problem("설치했지만 차가 움직여서 HUD 를 다시 시작하지 않았습니다.")
+      remote(address, "restart", timeout=90.0)
+      print("HUD 를 다시 시작했습니다. 10초쯤 뒤에 화면이 나옵니다.")
+    else:
+      print("젯슨 전원이 다음에 켜질 때부터 나옵니다 (바로 보려면 --now).")
+    print(describe(state))
+  elif action == "status":
+    print("자동 설치: " + ("켜짐" if ON.exists() else "꺼짐"))
+    if LAST.exists():
+      last = json.loads(LAST.read_text())
+      print(f"마지막 작업 {last.get('time')}: " + (last.get("error") or ", ".join(last.get("sent") or []) or "보낼 것 없음"))
+    print(describe(state_of(find_address(given))))
+  elif action == "remove":
+    ON.unlink(missing_ok=True)
+    remote(find_address(given), "remove")
+    print("젯슨에서 지웠습니다. 젯슨 전원이 다음에 켜질 때부터 순정 HUD 가 나옵니다.")
+  else:
+    print(__doc__)
+    return 2
+  return 0
+
+
+def main() -> int:
+  sys.path[0] = str(Path(__file__).resolve().parents[3])       # openpilot; not this folder, whose names are not meant to be imported
+  try:
+    return run(sys.argv[1:])
+  except Problem as problem:
+    if sys.argv[1:2] == ["auto"]:
+      note({"error": str(problem)})
+    print(problem)
+    return 1
+
+
+if __name__ == "__main__":
+  sys.exit(main())

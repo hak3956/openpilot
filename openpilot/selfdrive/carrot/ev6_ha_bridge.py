@@ -474,6 +474,15 @@ def last_gps_position() -> tuple[float, float] | None:
   return None
 
 
+def jetson_watch():
+  """EV6 HUD patch v30: keeps the HUD on a Jetson up to date while parked; does nothing until it was switched on."""
+  try:
+    from openpilot.selfdrive.carrot.ev6_jetson import Watch
+    return Watch()
+  except Exception:
+    return None
+
+
 def main() -> None:
   import openpilot.cereal.messaging as messaging
 
@@ -485,6 +494,7 @@ def main() -> None:
   sender = Sender(clock, boot)
   soc_reader = SocReader()
   gps_filter = GpsFilter()
+  jetson = jetson_watch()
 
   saved = load_json(STATE_PATH, {})
   total_m = float(saved.get("total_m", 0.0))
@@ -559,6 +569,12 @@ def main() -> None:
     cs = sm["carState"]
     speed = float(cs.vEgo) if started and tick - sm.recv_time["carState"] < 2.0 else 0.0
     engaged = bool(sm["selfdriveState"].enabled) if started else False
+    if jetson is not None:
+      try:
+        jetson.tick(not started or (tick - sm.recv_time["carState"] < 2.0 and str(cs.gearShifter) == "park" and abs(cs.vEgo) < 0.1), tick)
+      except Exception as exc:
+        print(f"ev6_ha_bridge: Jetson HUD updates stopped: {exc!r}", flush=True)
+        jetson = None
 
     if started:
       if trip is None:

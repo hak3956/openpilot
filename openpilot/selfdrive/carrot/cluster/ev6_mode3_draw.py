@@ -28,7 +28,7 @@ FONT_FILES = {"bold": "Pretendard-SemiBold.ttf", "regular": "Pretendard-Medium.t
 LATIN = frozenset(range(32, 127)) | frozenset(map(ord, "°·…"))
 KOREAN = frozenset(ord(c) for c in "".join(
     [*M.LIMIT_SIGNS.values(), *M.TURN_LABELS.values(), *(a + b for _, a, _, b in M.SIGNS.values()),
-     "도착시간분다음구간평균단속중정지예정감속카메라커브방지턱신호출발"]) if ord(c) >= 128)
+     "자동주행도착시간분다음구간평균단속중정지예정감속카메라커브방지턱신호출발"]) if ord(c) >= 128)
 MAX_GLYPHS = 900
 MAX_VERTICES = 24000
 MAX_MAP_VERTICES = 60000
@@ -468,6 +468,12 @@ class Screen:
         for i in range(4):
             on = (state.cruise_gap or 0) > i
             self.box(M.LEFT_X + i * 92.0, M.GAP_Y, 84.0, 13.0, 6.5, (M.ACCENT if engaged else M.OFF) if on else M.TRACK)
+        # v31: the share of this trip's distance that was driven with the cruise on, as on the parked screen
+        trip = getattr(state, "trip_report", None)
+        if trip is not None and trip.distance_m >= 100.0:
+            cy = M.GAP_Y + 48.0
+            self.text("자동주행" if self.r.language == "ko" else "Automatic", M.LEFT_X, cy, 24.0, M.MUTED, weight="regular")
+            self.text(f"{max(0.0, min(100.0, trip.auto_ratio_percent)):.0f}%", M.LEFT_X + M.LEFT_W, cy, 30.0, weight="regular", align=1.0)
 
     def wheel(self, cx, cy, r, degrees: float, rgb) -> None:
         self.ring(cx, cy, r, 4.5, rgb)
@@ -621,6 +627,13 @@ class Screen:
             self.ring(x, cy, 17.0, 4.0, rgb, start=-90.0, sweep=3.6 * level)
             self.polygon([(x + 2.5, cy - 9.0), (x - 5.5, cy + 1.5), (x, cy + 1.5)], M.WHITE)
             self.polygon([(x - 2.5, cy + 9.0), (x + 5.5, cy - 1.5), (x, cy - 1.5)], M.WHITE)
+            x -= 17.0
+            parts += 1
+        if extras.host is not None:
+            x = divide(x)
+            label, rgb = extras.host
+            x -= self.text(label, x, cy, 30.0, rgb, weight="regular", align=1.0) + 10.0
+            self.text("jetSON", x, cy + 1.0, 22.0, M.MUTED, weight="regular", align=1.0)
 
     def turn_icon(self, name: str, cx, cy, size, rgb=M.WHITE) -> None:
         lines = {"left": ((0.24, 0.46), (0.24, -0.12), (-0.46, -0.12)), "slight_left": ((0.14, 0.48), (0.14, 0.04), (-0.32, -0.42)),
@@ -734,12 +747,16 @@ def wanted(renderer, state) -> bool:
             and not renderer._ev6_reverse_screen_active(state))
 
 
-def extras_here() -> M.Extras:
-    """Read where the car's bus and the internet are. For a HUD on a Jetson, this is what would have to be sent there."""
+def extras_here(renderer=None) -> M.Extras:
+    """Read where the car's bus and the internet are; on a Jetson, sent there by the comma (v30, jetson/ev6_jetson_hud.py)."""
     import cluster_renderer as cr
     battery = cr.EV6_BATTERY.snapshot()
     weather = cr.EV6_WEATHER.snapshot() or {}
-    return M.Extras(battery, weather.get("temp"))
+    host = None
+    if hasattr(renderer, "host_health"):               # v30, on a Jetson: Carrot's HealthRenderer
+        from hud_health import temperature_label
+        host = temperature_label(renderer.host_health)
+    return M.Extras(battery, weather.get("temp"), host)
 
 
 def prepare(renderer, state) -> bool:
@@ -757,7 +774,7 @@ def prepare(renderer, state) -> bool:
         screen = getattr(renderer, "_ev6_mode3", None)
         if screen is None:
             screen = renderer._ev6_mode3 = Screen(renderer)
-        screen.compose(state, renderer._turn_signal_lights(state), extras_here(), now)
+        screen.compose(state, renderer._turn_signal_lights(state), extras_here(renderer), now)
         renderer._ev6_mode3_ready = True
     except Exception:
         if os.environ.get("EV6_MODE3_STRICT"):         # the smoke test wants to know
@@ -774,6 +791,12 @@ def draw(renderer, state) -> bool:
     renderer._ev6_mode3.show()
     from openpilot.common.indicator_display import draw as draw_indicator
     draw_indicator(730, 84, 460, renderer._korean_font or renderer._font, 24)
+    if hasattr(renderer, "host_health"):
+        # v30, on a Jetson (tools/jetlink/hud_health.py): a strip at the top when it is too hot or unwell, as there not beside an
+        # urgent alert of the car. Its temperature is in our own line (status), the badge would cover the clock
+        renderer.host_badge_drawn = True
+        if getattr(state, "alert", None) is None or calm_alert(state) is not None or not state.alert.size:
+            renderer._draw_alert_overlay(None)
     alert = getattr(state, "alert", None)
     if alert is not None and calm_alert(state) is None:
         # critical and full-screen ones look as on the normal screen, but in the middle of this one
