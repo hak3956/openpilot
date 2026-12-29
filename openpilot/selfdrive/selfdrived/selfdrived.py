@@ -826,7 +826,6 @@ class SelfdriveD:
     self.update_nnff_alert(CS)
 
     self.publish_selfdriveState(CS)
-
     self.CS_prev = CS
 
   def read_personality_param(self):

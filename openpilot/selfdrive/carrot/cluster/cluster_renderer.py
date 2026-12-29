@@ -2644,13 +2644,15 @@ class ClusterUiRenderer:
             self._draw_scene(scene, state)
             self._profile_add("render_world.draw_scene", profile_stage)
 
+    _usb_drive = False
+
     def _scene_for_state(
         self,
         state: ClusterUiState,
         highlight_lane_lit: bool,
         theme: ClusterTheme,
     ) -> ClusterScene:
-        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, clean_ui_enabled())
+        cache_key = (*cluster_scene_state_key(state), highlight_lane_lit, theme, clean_ui_enabled(), self._usb_drive)
         if self._scene_cache is not None and cache_key == self._scene_cache_key:
             return self._scene_cache
         scene = build_cluster_scene(
@@ -2658,6 +2660,7 @@ class ClusterUiRenderer:
             self._profile_add_elapsed if self.profile_enabled else None,
             highlight_lane_lit=highlight_lane_lit,
             theme=theme,
+            usb_drive=self._usb_drive,
         )
         self._scene_cache_key = cache_key
         self._scene_cache = scene
@@ -5422,16 +5425,6 @@ class ClusterUiRenderer:
         *,
         include_core_usage: bool = True,
     ) -> None:
-        # Optional Jetson research package. Use the git footer, never the warning layer.
-        try:
-            from tools.jetlink.study.lab.turn_readout import label
-            turn = label()
-            if turn:
-                self._draw_text(turn, GIT_STATUS_MARGIN + 6, DESIGN_HEIGHT - GIT_STATUS_BOTTOM_MARGIN - 25,
-                                23, (150, 214, 235))
-                return
-        except Exception:
-            pass
         if clean_ui_enabled():
             return  # EV6 HUD patch v6
         profile_stage = self._profile_start()
