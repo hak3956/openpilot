@@ -90,7 +90,7 @@ class Ground:
 
 def clay_model(file=CLAY_FILE, name=""):
     """The grey car (or another road user) as a model of 1 x 1 x 1 m (x right, y ahead, z up) like the others, or None."""
-    if CLAY_OFF.exists():
+    if os.path.exists(CLAY_OFF):      # not CLAY_OFF.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
         return None
     try:
         with np.load(file) as f:

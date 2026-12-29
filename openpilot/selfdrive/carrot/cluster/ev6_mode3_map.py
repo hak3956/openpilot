@@ -402,7 +402,7 @@ class Feed:
         self.asked = now
         if now >= self.look_at:
             self.look_at = now + 5.0
-            self.wanted = MAP_FILE.is_file() and not OFF_FILE.exists()
+            self.wanted = os.path.isfile(MAP_FILE) and not os.path.exists(OFF_FILE)      # closed to a Jetson's HUD (v33)
         if not self.wanted:
             self.stop()
             return None
