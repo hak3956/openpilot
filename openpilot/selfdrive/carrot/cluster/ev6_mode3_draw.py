@@ -1,9 +1,11 @@
-"""EV6 HUD patch v27: draws the "mode 3" driving layout (what and where: ev6_mode3.py; origin and license there).
+"""EV6 HUD patch v27, v29: draws the "mode 3" driving layout (what and where: ev6_mode3.py; origin and license there).
 
 Used while ClusterHudScreenMode is 8 (cluster_config.CLUSTER_SCREEN_MODE_EV6_MODE3); the P and R screens go first. The hooks in
 cluster_renderer.py call prepare() before a frame's render target is bound - the whole screen is drawn there at twice the
 panel's size, for smooth edges - and draw() inside it. Whatever goes wrong here gives the frame back to the normal driving
-screen for RETRY_S. Every picture is drawn by this file, except the cars, which are the 3D models that are there already.
+screen for RETRY_S. Every picture is drawn by this file, except the cars: ours is the 3D model that is there already, the others
+are grey clay ones (v29: ev6_clay_car.npz, made by tools/gen_clay_vehicles.py of leehyuk1108/carrotpilot, MIT License as in
+ev6_mode3.py; `touch /data/ev6_clay_off` for the coloured models). The map at the right (v29): ev6_mode3_map.py.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import numpy as np
 import pyray as rl
 
 import ev6_mode3 as M
+import ev6_mode3_map as MAP
 
 SCALE = 2
 RETRY_S = 10.0
@@ -28,6 +31,10 @@ KOREAN = frozenset(ord(c) for c in "".join(
      "도착시간분다음구간평균단속중정지예정감속카메라커브방지턱신호출발"]) if ord(c) >= 128)
 MAX_GLYPHS = 900
 MAX_VERTICES = 24000
+MAX_MAP_VERTICES = 60000
+CLAY_FILE = Path(__file__).resolve().parent / "assets/ev6_clay_car.npz"
+CLAY_OFF = Path("/data/ev6_clay_off")
+CLAY, CLAY_LEAD = (190, 179, 164), (232, 222, 208)
 
 
 def color(rgb, alpha: float = 1.0) -> rl.Color:
@@ -41,23 +48,27 @@ def vec(x: float, y: float) -> rl.Vector2:
 class Ground:
     """Hands all coloured surfaces to the GPU in one mesh; a call from Python for each corner would take too long."""
 
-    def __init__(self) -> None:
+    def __init__(self, most: int = MAX_VERTICES) -> None:
+        self.most = most
         mesh = rl.Mesh()
-        mesh.vertexCount, mesh.triangleCount = MAX_VERTICES, MAX_VERTICES // 3
-        mesh.vertices = rl.ffi.cast("float *", rl.mem_alloc(MAX_VERTICES * 12))
-        mesh.colors = rl.ffi.cast("unsigned char *", rl.mem_alloc(MAX_VERTICES * 4))
-        rl.ffi.buffer(mesh.vertices, MAX_VERTICES * 12)[:] = bytes(MAX_VERTICES * 12)
-        rl.ffi.buffer(mesh.colors, MAX_VERTICES * 4)[:] = bytes(MAX_VERTICES * 4)
+        mesh.vertexCount, mesh.triangleCount = most, most // 3
+        mesh.vertices = rl.ffi.cast("float *", rl.mem_alloc(most * 12))
+        mesh.colors = rl.ffi.cast("unsigned char *", rl.mem_alloc(most * 4))
+        rl.ffi.buffer(mesh.vertices, most * 12)[:] = bytes(most * 12)
+        rl.ffi.buffer(mesh.colors, most * 4)[:] = bytes(most * 4)
         self.held = rl.ffi.new("Mesh *", mesh)
         rl.upload_mesh(self.held, True)
         self.mesh, self.material = self.held[0], rl.load_material_default()
 
     def draw(self, grids) -> None:
-        parts = [M.grid_triangles(grid) for grid in grids]
+        self.triangles([M.grid_triangles(grid) for grid in grids])
+
+    def triangles(self, parts) -> None:
+        """parts: (corners, their colours) each, the lowest first."""
         if not parts:
             return
-        points = np.concatenate([p for p, _ in parts])[:MAX_VERTICES]
-        paint = np.ascontiguousarray(np.concatenate([c for _, c in parts])[:MAX_VERTICES].astype(np.uint8))
+        points = np.concatenate([p for p, _ in parts])[:self.most]
+        paint = np.ascontiguousarray(np.concatenate([c for _, c in parts])[:self.most].astype(np.uint8))
         xyz = np.zeros((len(points), 3), np.float32)
         xyz[:, :2] = points
         rl.rl_draw_render_batch_active()          # what was drawn before stays below
@@ -75,12 +86,44 @@ class Ground:
         rl.unload_material(self.material)
 
 
+def clay_model():
+    """The grey car as a model of 1 x 1 x 1 m (x right, y ahead, z up) like the others, or None."""
+    if CLAY_OFF.exists():
+        return None
+    try:
+        with np.load(CLAY_FILE) as f:
+            points = f["points"].astype(np.float32) * (float(f["scale"]) / 32767.0)
+            light, faces = f["light"], f["quads"][:, [0, 1, 2, 0, 2, 3]].reshape(-1).astype(np.uint16)
+    except (OSError, KeyError, ValueError) as exc:
+        print(f"EV6 mode 3: no clay cars: {exc!r}", flush=True)
+        return None
+    low, high = points.min(axis=0), points.max(axis=0)
+    size = high - low
+    corners = np.stack([points[:, 0] / size[0], (points[:, 2] - (low[2] + high[2]) * 0.5) / size[2], points[:, 1] / high[1]], axis=1)
+    paint = np.full((len(points), 4), 255, np.uint8)
+    paint[:, :3] = light[:, None]
+    mesh = rl.Mesh()
+    mesh.vertexCount, mesh.triangleCount = len(points), len(faces) // 3
+    for name, kind, values in (("vertices", "float *", corners.astype(np.float32)), ("colors", "unsigned char *", paint),
+                               ("indices", "unsigned short *", faces)):
+        data = np.ascontiguousarray(values).tobytes()
+        memory = rl.mem_alloc(len(data))
+        rl.ffi.buffer(memory, len(data))[:] = data
+        setattr(mesh, name, rl.ffi.cast(kind, memory))
+    held = rl.ffi.new("Mesh *", mesh)
+    rl.upload_mesh(held, False)
+    return rl.load_model_from_mesh(held[0])
+
+
 class Screen:
     def __init__(self, renderer) -> None:
         self.r = renderer
         self.anim = M.Animator()
         self.fonts: dict = {}
-        self.ground = Ground()
+        self.ground, self.map_ground = Ground(), Ground(MAX_MAP_VERTICES)
+        self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
+        self.map_retry = -math.inf
+        self.clay = clay_model()
         self.target = rl.load_render_texture(int(M.W) * SCALE, int(M.H) * SCALE)
         if not self.target.id:
             raise RuntimeError("no render texture for mode 3")
@@ -90,7 +133,11 @@ class Screen:
         for _, font in self.fonts.values():
             rl.unload_font(font)
         self.fonts = {}
+        self.map.stop()
         self.ground.close()
+        self.map_ground.close()
+        if self.clay is not None:
+            rl.unload_model(self.clay)
         rl.unload_render_texture(self.target)
 
     # --- text ------------------------------------------------------------------------------------------------------------
@@ -221,6 +268,7 @@ class Screen:
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
+                self.road_map(now)
                 self.washes(now)
                 self.speed(state, metric)
                 self.sign(state, metric)
@@ -290,7 +338,17 @@ class Screen:
                                                           (M.HORIZON_Y - M.H) / f * near, M.HORIZON_Y / f * near, near, 300.0))
             rl.rl_disable_backface_culling()
             up = rl.Vector3(0.0, 0.0, 1.0)
-            if r._other_vehicle_models:
+            if self.clay is not None:
+                for box, middle, right in vehicles:
+                    paint = CLAY_LEAD if box.primary else CLAY
+                    if box.cut_in:
+                        paint = cr.VEHICLE_CUTIN_TINT
+                    elif tuple(box.body_color[:3]) in (tuple(cr.RED), tuple(cr.AMBER)):
+                        paint = box.body_color[:3]                 # comes towards us or crosses
+                    shade = 0.45 + 0.55 * float(M.far_fade(middle))
+                    rl.draw_model_ex(self.clay, rl.Vector3(right, middle, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
+                                     rl.Vector3(box.width_m, box.length_m, box.height_m), color([c * shade for c in paint[:3]]))
+            elif r._other_vehicle_models:
                 for box, middle, right in vehicles:
                     index = r._other_model_index(box)
                     warning = cr.VEHICLE_CUTIN_TINT if box.cut_in else None
@@ -311,6 +369,36 @@ class Screen:
             rl.rl_draw_render_batch_active()
             rl.rl_enable_backface_culling()
             rl.end_mode_3d()
+
+    # --- map ---------------------------------------------------------------------------------------------------------------------
+    def road_map(self, now: float) -> None:
+        """At the right, below the next turn; fades out where it was when nobody knows any more where the car is."""
+        if now < self.map_retry:
+            return
+        try:
+            self.draw_map(now)
+        except Exception:                               # the rest of the screen does without it
+            if os.environ.get("EV6_MODE3_STRICT"):
+                raise
+            self.map_retry = now + 60.0
+            print("EV6 mode 3: the map failed, none for a while:", flush=True)
+            traceback.print_exc()
+
+    def draw_map(self, now: float) -> None:
+        view = self.map.view(now)
+        dt, self.map_t = 0.0 if self.map_t is None else min(0.3, max(0.0, now - self.map_t)), now
+        self.map_a = M.approach(self.map_a, float(view is not None), dt, 0.5)
+        self.map_view = view or self.map_view
+        if self.map_view is None or self.map_a <= 0.0:
+            return
+        alpha = float(M.smooth(self.map_a))
+        roads = MAP.road_triangles(self.map_view, self.map.roads, alpha)
+        parts = [] if roads is None else [roads]
+        parts += [M.grid_triangles(grid) for grid in MAP.route_grids(self.map_view, self.map.route, alpha)]
+        self.map_ground.triangles(parts)
+        cx, cy = MAP.CX, MAP.CY
+        self.polygon([(cx, cy - 15.0), (cx + 15.0, cy + 12.0), (cx, cy + 6.0)], M.WHITE, alpha)
+        self.polygon([(cx, cy - 15.0), (cx, cy + 6.0), (cx - 15.0, cy + 12.0)], M.WHITE, alpha)
 
     # --- lights at the sides ----------------------------------------------------------------------------------------------------
     def washes(self, now: float) -> None:
@@ -659,6 +747,8 @@ def prepare(renderer, state) -> bool:
     renderer._ev6_mode3_ready = False
     now = time.monotonic()
     if not wanted(renderer, state):
+        if getattr(renderer, "_ev6_mode3", None) is not None:
+            renderer._ev6_mode3.map.rest(now)
         return False
     if now < getattr(renderer, "_ev6_mode3_retry", -math.inf):
         return False
