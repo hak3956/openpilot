@@ -10,6 +10,8 @@ Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jets
 usage: python3 ev6_jetson.py key       this comma's public key, as the setup.json for the Jetson's card
                              install [address] [--now]   install at once; --now restarts the HUD (only while parked)
                              cars on | cars off          people, two-wheelers, cars and trucks in mode 3, found by the Jetson (v32)
+                             web on | web off | web new   the road in 3D in a browser of a phone or tablet in the same Wi-Fi (v41);
+                                                         new: another PIN, whoever was let in must enter it again
                              status [address] | on | off | remove [address] | forget (after the card was written again)
 """
 from __future__ import annotations
@@ -21,6 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tarfile
@@ -28,6 +31,7 @@ import time
 
 HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
 ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
+WEB, WEB_PORT = HOME / "web.json", 8088       # v41: {"pin": ..., "key": ...}
 RESTARTED = HOME / "restarted"                # v40: for what the HUD was started anew last
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
 SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
@@ -43,6 +47,34 @@ class Problem(Exception):
   """For the person at the keyboard."""
 
 
+def web_access() -> list[str] | None:
+  """[PIN, key] of the page for a browser, None while it is off."""
+  try:
+    value = json.loads(WEB.read_text())
+    return [str(value["pin"]), str(value["key"])]
+  except (OSError, ValueError, KeyError, TypeError):
+    return None
+
+
+def web_set(on: bool) -> None:
+  HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+  if not on:
+    WEB.unlink(missing_ok=True)
+    return
+  temporary = WEB.with_suffix(".new")
+  temporary.unlink(missing_ok=True)
+  with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+    json.dump({"pin": f"{secrets.randbelow(1000000):06d}", "key": secrets.token_hex(32)}, f)
+  os.replace(temporary, WEB)
+
+
+def web_text(address: str | None) -> str:
+  access = web_access()
+  if access is None:
+    return "웹 3D 화면: 꺼짐"
+  return f"웹 3D 화면: 켜짐, 주소 http://{address or '젯슨주소'}:{WEB_PORT} , PIN {access[0]}"
+
+
 # --- sent along with the display snapshot -------------------------------------------------------------------------------------
 class Sender:
   def __init__(self, messaging, position, soc) -> None:
@@ -53,14 +85,16 @@ class Sender:
   def value(self, now: float) -> dict:
     if now >= self.look_at:
       self.look_at = now + 2.0
-      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists()}
+      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists(),
+                    "web": web_access()}
     self.sm.update(0)
     p = self.position(self.sm)
     at = time.localtime()                 # v36: the Jetson has neither a clock nor the time zone; seconds of the day
     clock = at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec if at.tm_year >= 2025 else None
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
-            "clock": clock, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False)}
+            "clock": clock, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
+            "web": self.flags.get("web")}
 
 
 _sender: Sender | None = None
@@ -367,6 +401,21 @@ def run(arguments: list[str]) -> int:
     else:
       CARS_ON.unlink(missing_ok=True)
       print("차종 표시를 껐습니다. 몇 초 뒤에 멈춥니다.")
+  elif action == "web" and given in ("on", "off", "new"):
+    if given == "new" or given == "on" and web_access() is None:
+      web_set(True)
+    elif given == "off":
+      web_set(False)
+    if given == "off":
+      print("웹 3D 화면을 껐습니다. 몇 초 뒤에 닫힙니다.")
+    else:
+      try:
+        address = find_address(None)
+      except Problem:
+        address = None
+      print(web_text(address))
+      print("같은 와이파이의 핸드폰·패드·노트북 브라우저에서 위 주소를 열고 PIN 을 입력하세요." +
+            ("" if address else " 젯슨을 아직 못 찾았습니다. 주소는 젯슨이 켜진 뒤 status 로 볼 수 있습니다."))
   elif action == "forget":
     KNOWN.unlink(missing_ok=True)
     print("다음 연결 때 젯슨을 새로 기억합니다.")
@@ -399,7 +448,9 @@ def run(arguments: list[str]) -> int:
       last = json.loads(LAST.read_text())
       print(f"마지막 작업 {last.get('time')}: " + (last.get("error") or ", ".join(last.get("sent") or []) or "보낼 것 없음") +
             (" (HUD 다시 시작함)" if last.get("restarted") else ""))
-    print(describe(state_of(find_address(given))))
+    address = find_address(given)
+    print(describe(state_of(address)))
+    print(web_text(address))
   elif action == "remove":
     ON.unlink(missing_ok=True)
     remote(find_address(given), "remove")

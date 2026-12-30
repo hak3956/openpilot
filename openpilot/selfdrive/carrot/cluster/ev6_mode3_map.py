@@ -395,6 +395,7 @@ class Feed:
         self.pose = None         # (when, place, heading, latitude, m/s, rad/s to the right)
         self.roads = NO_ROADS
         self.route = np.empty((0, 2))
+        self.junctions = None    # v41, on a Jetson: jetson/ev6_junctions.py
         self.process = None
         self.asked = self.look_at = self.start_at = -math.inf
         self.wait = self.AGAIN_S
@@ -452,13 +453,15 @@ class Feed:
                     self.roads = Roads(*value)
                 elif kind == "route":
                     self.route = value
+                elif kind == "junctions":
+                    self.junctions = value
         except (EOFError, OSError, ValueError, pickle.UnpicklingError):
             pass                 # it has ended, view() sees to it
         finally:
             process.stdout.close()
 
     def stop(self) -> None:
-        process, self.process, self.pose = self.process, None, None
+        process, self.process, self.pose, self.junctions = self.process, None, None, None
         if process is not None:
             try:
                 process.stdin.close()
@@ -508,6 +511,7 @@ class Reader:
         self.tiles: dict[tuple[int, int], Roads] = {}
         self.told_at = None              # around which place the roads were told last
         self.route_id, self.route, self.route_told = 0, np.empty((0, 2)), 0.0
+        self.junctions, self.junctions_at = None, 0.0        # v41: a finder of them, and when it is asked next
 
     def step(self, sm, now: float) -> None:
         self._position(sm, now)
@@ -522,6 +526,20 @@ class Reader:
         if now >= self.route_told + 1.0:
             self.route_told = now
             self.tell(("route", self._route_part()))
+        if self.junctions is not None and now >= self.junctions_at:
+            self._junctions(now)
+
+    def _junctions(self, now: float) -> None:
+        size = metres_per_tile(self.car.latitude)
+        try:
+            if not self.junctions.ready(self.car.place, size):
+                return
+            self.junctions_at = now + 1.0
+            found = self.junctions.ahead(self.car.place, size, self.car.heading) if self.car.sure >= SURE else None
+        except Exception as exc:                     # the map does without them
+            print(f"EV6 map: junctions: {exc!r}", file=sys.stderr, flush=True)
+            self.junctions_at, found = now + 30.0, None
+        self.tell(("junctions", found))
 
     def _position(self, sm, now: float) -> None:
         position = self.position(sm)
@@ -639,6 +657,9 @@ def read_forever() -> None:
         out.flush()
 
     reader = Reader(PMTiles(FileSource(MAP_FILE)), decode_roads, navigation_position, tell)
+    if remote:
+        from ev6_junctions import Junctions
+        reader.junctions = Junctions(reader.archive, decode_roads, ZOOM)
     while True:
         started = time.monotonic()
         sm.update(0)

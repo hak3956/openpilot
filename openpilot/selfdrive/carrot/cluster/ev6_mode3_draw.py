@@ -10,6 +10,7 @@ ev6_mode3.py). The map at the right (v29): ev6_mode3_map.py.
 """
 from __future__ import annotations
 
+import importlib.util
 import math
 import os
 import time
@@ -135,14 +136,33 @@ class Screen:
         # not CLAY_ON.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
         self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
         self.kinds = M.Kinds()                        # v37
-        self.marks: list[dict] = []                   # v38: painted on the road
+        self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
+        self.junctions: list = []                     # v41
+        self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
+        self.fine = self.fine_car()
         self.target = rl.load_render_texture(int(M.W) * SCALE, int(M.H) * SCALE)
         if not self.target.id:
             raise RuntimeError("no render texture for mode 3")
         rl.set_texture_filter(self.target.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
 
+    @staticmethod
+    def fine_car():
+        """v41: our car from a fine model, only on a Jetson; None: the one of the other screens."""
+        if importlib.util.find_spec("ev6_mode3_car") is None:
+            return None
+        try:
+            from ev6_mode3_car import Car
+            return Car()
+        except Exception as exc:
+            if os.environ.get("EV6_MODE3_STRICT"):
+                raise
+            print(f"EV6 mode 3: our car as on the other screens, {exc!r}", flush=True)
+            return None
+
     def close(self) -> None:
+        if self.fine is not None:
+            self.fine.close()
         for _, font in self.fonts.values():
             rl.unload_font(font)
         self.fonts = {}
@@ -263,31 +283,66 @@ class Screen:
         self.polygon([(bx, by), (neck[0] - dy * side, neck[1] + dx * side), (neck[0] + dy * side, neck[1] - dx * side)], rgb)
 
     # --- the frame ----------------------------------------------------------------------------------------------------------
+    def look(self, state, now: float, low: bool = False):
+        """What there is around, for the drawing and for the page in a browser (v41): (camera, road users), marks and junctions beside."""
+        dt = 0.0 if self.anim.last is None else min(0.3, max(0.0, now - self.anim.last))
+        self.anim.update(state, bool(self.r.is_metric), now, low)
+        eye = self.anim.view.update(state, now, self.anim.low_a)
+        self.vehicles = self.road_users(state)
+        self.junctions = self.side_roads(state, now, dt)
+        return eye, self.vehicles
+
+    def side_roads(self, state, now: float, dt: float) -> list:
+        import cluster_renderer as cr
+
+        shown = getattr(cr, "EV6_JUNCTIONS", None)           # v41, only on a Jetson with a map
+        if shown is None:
+            return []
+        try:
+            view = self.map.view(now)
+            _, left, right = M.road_lines(state)
+            return shown.view(self.map.junctions, view, self.marks, left, right, dt)
+        except Exception as exc:                              # the rest goes on without them
+            if os.environ.get("EV6_MODE3_STRICT"):
+                raise
+            print(f"EV6 junctions: switched off, {exc!r}", flush=True)
+            cr.EV6_JUNCTIONS = None
+            return []
+
+    @staticmethod
+    def path_end(vehicles) -> float | None:
+        """The path is drawn as far as to whoever is before us."""
+        lead = min((v[1] - v[0].length_m * 0.5 for v in vehicles if abs(v[2]) < 1.4 and v[1] > 4.0), default=None)
+        return None if lead is None else max(9.0, lead - 0.8)
+
     def compose(self, state, signal_lights, extras: M.Extras, now: float) -> None:
+        import cluster_renderer as cr
+
         metric = bool(self.r.is_metric)
         low = calm_alert(state) is not None or getattr(getattr(state.navi_live, "route", None), "remaining_distance_m", 0) > 0
-        self.anim.update(state, metric, now, low)
-        eye = self.anim.view.update(state, now, self.anim.low_a)
-        vehicles = self.road_users(state)              # may build meshes: before the target is bound
+        eye, vehicles = self.look(state, now, low)      # may build meshes: before the target is bound
+        fine = self.fine if cr.ego_model_name(state.car_fingerprint) == "ev6" else None
+        if fine is not None:
+            fine.draw(eye)
         rl.begin_texture_mode(self.target)
         try:
             rl.clear_background(color(M.BG))
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
-                lead = min((v[1] - v[0].length_m * 0.5 for v in vehicles if abs(v[2]) < 1.4 and v[1] > 4.0), default=None)
-                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, None if lead is None else lead - 0.8,
-                                     self.marks)
+                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, self.path_end(vehicles), self.marks, self.junctions)
                 for box, middle, right in vehicles:
                     place, (width, length, _) = M.drawn(box, middle)
                     grids.append(self.shadow(eye, right, place, width, length))
                 self.ground.draw(grids)
             finally:
                 rl.rl_pop_matrix()
-            self.cars(eye, state, vehicles)
+            self.cars(eye, state, vehicles, ours=fine is None)
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
+                if fine is not None:
+                    fine.show()
                 self.road_map(now)
                 self.washes(now)
                 self.speed(state, metric)
@@ -356,7 +411,7 @@ class Screen:
         alpha = 0.75 * np.outer([0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]) * M.far_fade(middle) * M.side_fade(points[..., 0])
         return points, M.rgba((0, 0, 0), alpha)
 
-    def cars(self, view: M.Eye, state, vehicles) -> None:
+    def cars(self, view: M.Eye, state, vehicles, ours: bool = True) -> None:
         import cluster_renderer as cr
         from cluster_scene import EV6_EGO_HEIGHT_M, EV6_EGO_LENGTH_M, EV6_EGO_WIDTH_M
 
@@ -376,6 +431,8 @@ class Screen:
                                                           (view.row - M.H) / f * near, view.row / f * near, near, 300.0))
             rl.rl_disable_backface_culling()
             up = rl.Vector3(0.0, 0.0, 1.0)
+            for ahead, right, low, high, radius, rgb in M.post_parts(self.marks):
+                rl.draw_cylinder_ex(rl.Vector3(right, ahead, low), rl.Vector3(right, ahead, high), radius, radius, 10, color(rgb))
             others = [v for v in vehicles if (self.others or {}).get(getattr(v[0], "kind", "car")) is not None]
             for box, middle, right in others:
                 plain, lead = (COOL, COOL_LEAD) if self.clay is None else (CLAY, CLAY_LEAD)
@@ -413,7 +470,7 @@ class Screen:
             model, name = r._ego_model(cr.ego_model_name(state.car_fingerprint))
             size = (EV6_EGO_WIDTH_M, EV6_EGO_LENGTH_M, EV6_EGO_HEIGHT_M) if name == "ev6" else (1.95, 4.68, 1.5)
             model = model or r._vehicle_model
-            if model is not None:
+            if model is not None and ours:
                 rl.draw_model_ex(model, rl.Vector3(0.0, (M.REAR_M + M.NOSE_M) * 0.5, 0.0), up, 0.0,
                                  rl.Vector3(*(M.CAR_SCALE * v for v in size)), rl.WHITE)
         finally:
@@ -556,8 +613,10 @@ class Screen:
             self.box(x, cy - 15.0, tag, 30.0, 8.0, M.AMBER, alpha)
             self.text(reason, x + tag * 0.5, cy, 21.0, M.INK, alpha, align=0.5)
 
-    def signal(self, state) -> None:
-        """The traffic light ahead, top left: the model's, with the navigation's seconds; else what the signal assist sees."""
+    @staticmethod
+    def light(state) -> tuple:
+        """The traffic light ahead: the model's, with the navigation's seconds; else what the signal assist sees. (1 red, 2 green, 3 both or
+        0; whether that is only remembered; seconds left or None)"""
         told = getattr(state.navi_live, "traffic_light", None)
         lit, held, left = {1: 1, 2: 2}.get(state.traffic_state, 0), False, None
         if told is not None:
@@ -572,9 +631,14 @@ class Screen:
                     lit, held, _ = signal_display_status()
             except Exception:
                 pass
-        if lit not in (1, 2, 3):
+        return (lit if lit in (1, 2, 3) else 0), held, int(left) if left and 0 < left < 1000 else None
+
+    def signal(self, state) -> None:
+        """The traffic light, top left."""
+        lit, held, left = self.light(state)
+        if not lit:
             return
-        value = str(left) if left and 0 < left < 1000 else ""
+        value = "" if left is None else str(left)
         x, cy = M.LEFT_X, 44.0
         self.box(x, cy - 21.0, 78.0 + (self.width(value, 34.0) + 14.0 if value else 0.0), 42.0, 21.0, (24, 28, 36))
         for i, rgb in enumerate((M.DANGER, M.GREEN)):
@@ -823,12 +887,30 @@ def extras_here(renderer=None) -> M.Extras:
 
 def prepare(renderer, state) -> bool:
     """Draws the screen aside, before the frame's own render target is bound. False: the normal screen is to be shown."""
+    import cluster_renderer as cr
+
+    ready = compose(renderer, state)
+    if getattr(cr, "EV6_WEB", None) is not None:          # v41, only on a Jetson: the page in a browser
+        import ev6_web
+
+        def look() -> Screen:
+            if not ready:                                 # P, or another screen mode
+                if getattr(renderer, "_ev6_mode3", None) is None:
+                    renderer._ev6_mode3 = Screen(renderer)
+                renderer._ev6_mode3.look(state, time.monotonic())
+            return renderer._ev6_mode3
+        ev6_web.show(renderer, state, look, lambda: extras_here(renderer))
+    return ready
+
+
+def compose(renderer, state) -> bool:
     renderer._ev6_mode3_ready = False
     now = time.monotonic()
     if not wanted(renderer, state):
-        if getattr(renderer, "_ev6_mode3", None) is not None:
+        import cluster_renderer as cr
+        web = getattr(cr, "EV6_WEB", None)
+        if getattr(renderer, "_ev6_mode3", None) is not None and not (web is not None and web.watched):
             renderer._ev6_mode3.map.rest(now)
-            import cluster_renderer as cr
             if getattr(cr, "EV6_OTHERS", None) is not None:      # v32
                 cr.EV6_OTHERS.rest()
         return False

@@ -578,20 +578,47 @@ def ribbon(eye: Eye, line, half_m: float, color, alpha: float, ahead: np.ndarray
 DASH_M, DASH_EVERY_M = 4.0, 6.4
 
 
-def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 0.0) -> Grid:
+def runs(line, gaps, near: float) -> list[tuple[float, float]]:
+    """From where to where a line is drawn when it is left out in the gaps [(from, to)]."""
+    out, at = [], near
+    for a, b in sorted(gaps):
+        if a > at:
+            out.append((at, a))
+        at = max(at, b)
+    end = float(line[0][-1])
+    if at < end:
+        out.append((at, end))
+    return [(a, min(b, end)) for a, b in out if min(b, end) - a > 0.3]
+
+
+def ribbons(eye: Eye, line, half_m: float, color, alpha: float, gaps=(), aside: float = 0.0) -> list[Grid]:
+    if not gaps:
+        return [ribbon(eye, line, half_m, color, alpha, aside=aside)]
+    out = []
+    for a, b in runs(line, gaps, eye.near):
+        rows = eye.rows[(eye.rows > a) & (eye.rows < b)]
+        out.append(ribbon(eye, line, half_m, color, alpha, np.concatenate([[a], rows, [b]]), aside))
+    return out
+
+
+def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 0.0, gaps=()) -> Grid:
     """Strokes which pass by as we drive: one ribbon that cannot be seen between them."""
     end = min(float(line[0][-1]), 100.0)
     first = eye.near - DASH_M
     starts = np.arange(first - (odometer_m + first) % DASH_EVERY_M, end, DASH_EVERY_M)
+    for low, high in gaps:
+        starts = starts[(starts + DASH_M * 0.5 < low) | (starts + DASH_M * 0.5 > high)]
+    if not len(starts):
+        return np.empty((0, 2, 2)), np.empty((0, 2, 4))
     a, b = np.clip(starts, eye.near, end), np.clip(starts + DASH_M, eye.near, end)
     points, colors = ribbon(eye, line, 0.08, color, 0.92, (a[:, None] + (b - a)[:, None] * np.array([0.0, 0.0, 0.5, 1.0, 1.0])).reshape(-1), aside)
     colors[0::5, :, 3] = colors[4::5, :, 3] = 0.0
     return points, colors
 
 
-def between(eye: Eye, left, right, color, alpha: float) -> Grid:
+def between(eye: Eye, left, right, color, alpha: float, end: float | None = None) -> Grid:
     """The ground between two lines."""
-    y = eye.rows[eye.rows <= min(left[0][-1], right[0][-1])]
+    y = eye.rows[eye.rows <= min(left[0][-1], right[0][-1], 1e9 if end is None else end)]
     a, b = eye.project(np.interp(y, *left), y), eye.project(np.interp(y, *right), y)
     b[:, 0] = np.maximum(a[:, 0], b[:, 0])
     columns = np.linspace(FIELD_LEFT, FIELD_RIGHT, 13)[None]
@@ -634,6 +661,8 @@ def paint_grids(eye: Eye, marks) -> list[Grid]:
     """v38: the crosswalks and stop lines that the Jetson has found (jetson/ev6_cars_paint.py). The bars' number and places are not measured."""
     out = []
     for mark in marks:
+        if mark["kind"] == "post":
+            continue
         slope, c = math.tan(mark["way"]), math.cos(mark["way"])
         left, right = mark["y"] + mark["left"] * c, mark["y"] + mark["right"] * c
         if mark["kind"] == "walk":
@@ -654,8 +683,68 @@ def paint_grids(eye: Eye, marks) -> list[Grid]:
     return out
 
 
-def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None, marks=()) -> list[Grid]:
-    """The ground from the bottom to the top layer. Nothing here is guessed: a line the model does not see is not drawn."""
+POST_ORANGE, POST_WHITE = (232, 92, 36), (236, 236, 232)
+POST_BANDS = ((0.0, 0.46, POST_ORANGE), (0.46, 0.6, POST_WHITE), (0.6, 0.72, POST_ORANGE), (0.72, 0.86, POST_WHITE), (0.86, 1.0, POST_ORANGE))
+
+
+def post_parts(marks) -> list:
+    """v41: the orange posts between lanes that the Jetson has found (jetson/ev6_cars_posts.py): [(ahead, right, from and to which height,
+    radius, colour)]. Somewhat thicker than they are, the more so far away: they would hardly be seen."""
+    out = []
+    for mark in marks:
+        if mark["kind"] == "post" and NEAR_M < mark["x"] < 60.0:
+            radius = 0.065 + 0.0022 * max(0.0, mark["x"])
+            shade = mark["shade"] * float(far_fade(mark["x"]))
+            for low, high, rgb in POST_BANDS:
+                out.append((mark["x"], mark["y"], low * mark["long"], high * mark["long"], radius,
+                            tuple(b + (c - b) * shade for b, c in zip(BG, rgb))))
+    return out
+
+
+def side_road_grids(eye: Eye, junctions) -> list[Grid]:
+    """v41: the ground and the kerbs of the roads that go off (jetson/ev6_junctions.py)."""
+    ground, kerbs = [], []
+    for one in junctions:
+        for _side, near, far, _rank in one.roads:
+            if max(near[:, 0].max(), far[:, 0].max()) < eye.near + 1.0:
+                continue
+            gone = np.concatenate([np.ones(len(near) - 5), np.linspace(1.0, 0.0, 6)[1:]]) * one.shade
+            share = np.linspace(0.0, 1.0, 9)[None, :, None]
+            flat = near[:, None] * (1.0 - share) + far[:, None] * share
+            ahead = np.maximum(flat[..., 0], eye.near)
+            points = eye.project(flat[..., 1], ahead)
+            ground.append((points, rgba(ROAD, ROAD_ALPHA * gone[:, None] * far_fade(ahead) * side_fade(points[..., 0]))))
+            for line in (near, far):
+                keep = line[:, 0] > eye.near
+                if keep.sum() < 2:
+                    continue
+                line, seen = line[keep], gone[keep]
+                step = np.gradient(line, axis=0)
+                across = np.stack([-step[:, 1], step[:, 0]], axis=1) / np.maximum(np.hypot(step[:, 0], step[:, 1]), 1e-6)[:, None]
+                sides = line[:, None] + across[:, None] * np.array([-0.09, 0.09])[:, None]
+                points = eye.project(sides[..., 1], np.maximum(sides[..., 0], eye.near))
+                thin = np.hypot(*(points[:, 1] - points[:, 0]).T)                 # px: thinner than one it only gets paler
+                push = np.maximum(0.0, 1.2 - thin) * 0.5
+                points[:, 0, 1] -= push
+                points[:, 1, 1] += push
+                kerbs.append((points, rgba(EDGE, 0.5 * seen[:, None] * np.minimum(1.0, np.maximum(thin, 0.3))[:, None] * far_fade(line[:, :1]) *
+                                           side_fade(points[..., 0]))))
+    return ground + kerbs
+
+
+def without(line, gaps):
+    """A kerb of the model that does not follow the side road's: straight across the gaps."""
+    if line is None or not gaps:
+        return line
+    keep = np.ones(len(line[0]), bool)
+    for a, b in gaps:
+        if b < 500.0:
+            keep &= (line[0] < a) | (line[0] > b)
+    return (line[0][keep], line[1][keep]) if keep.sum() >= 2 else line
+
+
+def road_lines(state):
+    """[(line, mark)] from left to right, and our road's two kerbs, None where they are not seen"""
     lane = max(2.4, min(4.6, state.lane_width_m or 3.5))
     lines = []
     for mark in state.lanes:
@@ -664,25 +753,43 @@ def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float
             if line is not None:
                 lines.append((line, mark))
     lines.sort(key=lambda item: float(np.interp(8.0, *item[0])))
-    left = way(state.left_road_edge_points, state.left_road_edge_lateral_shift_m or 0.0)
-    right = way(state.right_road_edge_points, state.right_road_edge_lateral_shift_m or 0.0)
+    return (lines, way(state.left_road_edge_points, state.left_road_edge_lateral_shift_m or 0.0),
+            way(state.right_road_edge_points, state.right_road_edge_lateral_shift_m or 0.0))
+
+
+def road_gaps(junctions):
+    """What of our own road is not drawn at the junctions: the left kerb, the right one, the lines of the lanes, and where it ends."""
+    junctions = [one for one in junctions if one.shade > 0.5]
+    sides = [[gap for one in junctions for gap in one.gaps[i]] for i in (0, 1)]
+    ends = [one.end for one in junctions if one.end is not None]
+    return (*sides, [one.box for one in junctions if one.box is not None], min(ends) if ends else None)
+
+
+def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None, marks=(), junctions=()) -> list[Grid]:
+    """The ground from the bottom to the top layer. Nothing here is guessed: a line the model does not see is not drawn."""
+    lines, left, right = road_lines(state)
+    gaps_left, gaps_right, gaps, end = road_gaps(junctions)
+    left, right = without(left, gaps_left), without(right, gaps_right)
     out = []
     a, b = left or (lines[0][0] if lines else None), right or (lines[-1][0] if lines else None)
     if a is not None and b is not None:
-        out.append(between(eye, a, b, ROAD, ROAD_ALPHA))
-    out.extend(ribbon(eye, edge, 0.09, EDGE, 0.5) for edge in (left, right) if edge is not None)
+        out.append(between(eye, a, b, ROAD, ROAD_ALPHA, end))
+    out.extend(side_road_grids(eye, junctions))
+    for edge, own in ((left, gaps_left), (right, gaps_right)):
+        if edge is not None:
+            out.extend(ribbons(eye, edge, 0.09, EDGE, 0.5, own))
     for line, mark in lines:
         ours = mark.width == 7                                       # the lines beside us, which our car's camera tells of
         side = int(mark.offset > state.ego_lane_offset)
         color, kind = (paints.colors[side], paints.codes[side] % 10) if ours else (WHITE_PAINT, 0)
         inner = -0.15 if side else 0.15
         if ours and kind in (4, 5, 6):
-            out.append(ribbon(eye, line, 0.06, color, 0.95, aside=-inner))
-            out.append(dashed(eye, line, odometer_m, color, inner) if kind == 5 else ribbon(eye, line, 0.06, color, 0.95, aside=inner))
+            out.extend(ribbons(eye, line, 0.06, color, 0.95, gaps, -inner))
+            out.extend([dashed(eye, line, odometer_m, color, inner, gaps)] if kind == 5 else ribbons(eye, line, 0.06, color, 0.95, gaps, inner))
         elif mark.style == "solid":
-            out.append(ribbon(eye, line, 0.06, color, 0.95))
+            out.extend(ribbons(eye, line, 0.06, color, 0.95, gaps))
         else:
-            out.append(dashed(eye, line, odometer_m, color))
+            out.append(dashed(eye, line, odometer_m, color, gaps=gaps))
     out.extend(paint_grids(eye, marks))
     path = path_grid(eye, state, stop_m)
     if path is not None:
