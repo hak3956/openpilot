@@ -138,6 +138,7 @@ class Screen:
         self.kinds = M.Kinds()                        # v37
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
+        self.slowly = M.Slowly()                      # v43
         self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.fine = self.fine_car()
@@ -288,6 +289,7 @@ class Screen:
         dt = 0.0 if self.anim.last is None else min(0.3, max(0.0, now - self.anim.last))
         self.anim.update(state, bool(self.r.is_metric), now, low)
         eye = self.anim.view.update(state, now, self.anim.low_a)
+        self.slowly.update(M.ego_kph(state), dt)
         self.vehicles = self.road_users(state)
         self.junctions = self.side_roads(state, now, dt)
         return eye, self.vehicles
@@ -390,7 +392,7 @@ class Screen:
         if others is not None:
             try:
                 found = others.view(state.speed_kph / 3.6)
-                self.marks = others.paint()
+                self.marks = self.slowly.marks(others.paint())
             except Exception as exc:                    # the rest of the screen goes on without them
                 if os.environ.get("EV6_MODE3_STRICT"):
                     raise
@@ -613,10 +615,11 @@ class Screen:
             self.box(x, cy - 15.0, tag, 30.0, 8.0, M.AMBER, alpha)
             self.text(reason, x + tag * 0.5, cy, 21.0, M.INK, alpha, align=0.5)
 
-    @staticmethod
-    def light(state) -> tuple:
+    def light(self, state) -> tuple:
         """The traffic light ahead: the model's, with the navigation's seconds; else what the signal assist sees. (1 red, 2 green, 3 both or
         0; whether that is only remembered; seconds left or None)"""
+        if not self.slowly.on:                        # v43
+            return 0, False, None
         told = getattr(state.navi_live, "traffic_light", None)
         lit, held, left = {1: 1, 2: 2}.get(state.traffic_state, 0), False, None
         if told is not None:

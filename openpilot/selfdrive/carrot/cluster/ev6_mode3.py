@@ -345,6 +345,24 @@ def going(state) -> tuple[bool, bool]:
     return bool(state.left_signal or state.lane_change == "left"), bool(state.right_signal or state.lane_change == "right")
 
 
+class Slowly:
+    """v43: the traffic light, crosswalks and stop lines are shown only while we drive slowly; faster they are more often wrong than of use."""
+
+    ON_KPH, OFF_KPH, FADE_S = 40.0, 45.0, 0.4
+
+    def __init__(self) -> None:
+        self.on, self.share = None, 0.0
+
+    def update(self, kph: float, dt: float) -> None:
+        first = self.on is None
+        self.on = kph <= (self.OFF_KPH if self.on else self.ON_KPH)
+        self.share = float(self.on) if first else approach(self.share, float(self.on), dt, self.FADE_S)
+
+    def marks(self, marks: list) -> list:
+        """The lane posts stay: they stand along fast roads too."""
+        return [m if m["kind"] == "post" else {**m, "shade": m["shade"] * self.share} for m in marks if m["kind"] == "post" or self.share > 0.0]
+
+
 # --- the camera (v36) ------------------------------------------------------------------------------------------------------
 # Metres: x to the right and y ahead of the model's origin (the device behind the windscreen), as modelV2 gives them.
 CENTER_X = 960.0
