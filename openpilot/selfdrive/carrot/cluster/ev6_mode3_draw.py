@@ -134,6 +134,7 @@ class Screen:
         self.map_retry = -math.inf
         self.clay = clay_model()
         self.kinds = M.Kinds()                        # v37
+        self.marks: list[dict] = []                   # v38: painted on the road
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.target = rl.load_render_texture(int(M.W) * SCALE, int(M.H) * SCALE)
         if not self.target.id:
@@ -274,7 +275,8 @@ class Screen:
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
                 lead = min((v[1] - v[0].length_m * 0.5 for v in vehicles if abs(v[2]) < 1.4 and v[1] > 4.0), default=None)
-                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, None if lead is None else lead - 0.8)
+                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, None if lead is None else lead - 0.8,
+                                     self.marks)
                 for box, middle, right in vehicles:
                     place, (width, length, _) = M.drawn(box, middle)
                     grids.append(self.shadow(eye, right, place, width, length))
@@ -328,9 +330,11 @@ class Screen:
             if M.NEAR_M < middle < 110.0 and abs(right) < 9.0:
                 out.append((box, middle, right))
         others, found = getattr(cr, "EV6_OTHERS", None), None
+        self.marks = []
         if others is not None and self.clay is not None:
             try:
                 found = others.view(state.speed_kph / 3.6)
+                self.marks = others.paint()
             except Exception as exc:                    # the rest of the screen goes on without them
                 if os.environ.get("EV6_MODE3_STRICT"):
                     raise
@@ -678,8 +682,14 @@ class Screen:
         if extras.host is not None:
             x = divide(x)
             label, rgb = extras.host
-            x -= self.text(label, x, cy, 30.0, rgb, weight="regular", align=1.0) + 10.0
-            self.text("jetSON", x, cy + 1.0, 22.0, M.MUTED, weight="regular", align=1.0)
+            row = cy - 12.0 if extras.load else cy
+            end = x
+            x -= self.text(label, x, row, 30.0, rgb, weight="regular", align=1.0) + 10.0
+            self.text("jetSON", x, row + 1.0, 22.0, M.MUTED, weight="regular", align=1.0)
+            for name, percent in reversed(extras.load):               # v38: below it, how busy it is
+                rgb = M.DANGER if percent >= 97.0 else M.AMBER if percent >= 90.0 else M.WHITE
+                end -= self.text(f"{percent:.0f}%", end, cy + 16.0, 20.0, rgb, weight="regular", align=1.0) + 5.0
+                end -= self.text(name, end, cy + 16.0, 18.0, M.MUTED, weight="regular", align=1.0) + 14.0
 
     def turn_icon(self, name: str, cx, cy, size, rgb=M.WHITE) -> None:
         lines = {"left": ((0.24, 0.46), (0.24, -0.12), (-0.46, -0.12)), "slight_left": ((0.14, 0.48), (0.14, 0.04), (-0.32, -0.42)),
@@ -800,11 +810,13 @@ def extras_here(renderer=None) -> M.Extras:
     import cluster_renderer as cr
     battery = cr.EV6_BATTERY.snapshot()
     weather = cr.EV6_WEATHER.snapshot() or {}
-    host = None
+    host, load = None, ()
     if hasattr(renderer, "host_health"):               # v30, on a Jetson: Carrot's HealthRenderer
         from hud_health import temperature_label
         host = temperature_label(renderer.host_health)
-    return M.Extras(battery, weather.get("temp"), host)
+        renderer.ev6_load = getattr(renderer, "ev6_load", None) or M.Load()
+        load = renderer.ev6_load(renderer.host_health, time.monotonic())
+    return M.Extras(battery, weather.get("temp"), host, load)
 
 
 def prepare(renderer, state) -> bool:

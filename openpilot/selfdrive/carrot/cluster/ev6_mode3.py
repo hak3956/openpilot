@@ -236,6 +236,49 @@ class Extras:
     battery_percent: float | None = None
     outside_c: float | None = None
     host: tuple | None = None
+    load: tuple = ()          # v38: and how busy it is, (what, percent) each
+
+
+class Load:
+    """v38: how busy the Jetson is, by what its own program measures once a second (tools/jetlink/host_performance.py): the last few seconds."""
+    SAMPLES, OLD_S = 5, 5.0
+
+    def __init__(self) -> None:
+        self.kept: list[tuple[float, dict]] = []
+
+    def __call__(self, health, now: float) -> tuple:
+        told = health.get("performance") if isinstance(health, dict) else None
+        at = told.get("sample_mono") if isinstance(told, dict) else None
+        if at is not None and (not self.kept or at != self.kept[-1][0]):
+            self.kept = [*self.kept, (at, self.read(told))][-self.SAMPLES:]
+        self.kept = [one for one in self.kept if 0.0 <= now - one[0] < self.OLD_S + self.SAMPLES]
+        if not self.kept or now - self.kept[-1][0] > self.OLD_S:
+            return ()
+        out = []
+        for name in ("CPU", "GPU", "RAM"):
+            values = [one[name] for _, one in self.kept if name in one]
+            if values:
+                out.append((name, sum(values) / len(values)))
+        return tuple(out)
+
+    @staticmethod
+    def read(told: dict) -> dict:
+        def good(value) -> bool:
+            return isinstance(value, (int, float)) and not isinstance(value, bool) and 0.0 <= value <= 100.0
+        out = {}
+        busy = [one.get("busy_pct") for one in told.get("cpu") or () if isinstance(one, dict) and one.get("online")]
+        busy = [value for value in busy if good(value)]
+        if busy:
+            out["CPU"] = sum(busy) / len(busy)
+        gpu = [one.get("load_pct") for one in (told.get("gpu") or {}).values() if isinstance(one, dict)]
+        gpu = [value for value in gpu if good(value)]
+        if gpu:
+            out["GPU"] = max(gpu)
+        memory = told.get("memory") or {}
+        whole, free = memory.get("MemTotal_kb"), memory.get("MemAvailable_kb")
+        if whole and free is not None and good(100.0 * (1.0 - free / whole)):
+            out["RAM"] = 100.0 * (1.0 - free / whole)
+        return out
 
 
 def approach(value: float, target: float, dt: float, seconds: float) -> float:
@@ -603,7 +646,34 @@ def path_grid(eye: Eye, state, stop_m: float | None) -> Grid | None:
     return points, colors
 
 
-def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None) -> list[Grid]:
+BAR_M, BAR_EVERY_M = 0.5, 1.0
+
+
+def paint_grids(eye: Eye, marks) -> list[Grid]:
+    """v38: the crosswalks and stop lines that the Jetson has found (jetson/ev6_cars_paint.py). The bars' number and places are not measured."""
+    out = []
+    for mark in marks:
+        slope, c = math.tan(mark["way"]), math.cos(mark["way"])
+        left, right = mark["y"] + mark["left"] * c, mark["y"] + mark["right"] * c
+        if mark["kind"] == "walk":
+            count = max(2, int((right - left - BAR_M) / BAR_EVERY_M + 0.5) + 1)
+            middles = (left + right) / 2 + (np.arange(count) - (count - 1) / 2) * BAR_EVERY_M
+            bars, alpha = [(at - BAR_M / 2, at + BAR_M / 2) for at in middles], 0.62
+        else:
+            bars, alpha = [(left, right)], 0.92
+        for a, b in bars:
+            x = np.linspace(a, b, 2 if mark["kind"] == "walk" else 9)
+            middle = mark["x"] + slope * (x - mark["y"])
+            along = np.linspace(-0.5, 0.5, 7 if mark["kind"] == "walk" else 2)[:, None] * mark["long"]
+            y = np.maximum(middle + along, eye.near)
+            if y.max() - y.min() < 0.05 or middle.max() + mark["long"] / 2 <= eye.near + 0.05:
+                continue
+            points = eye.project(np.broadcast_to(x, y.shape), y)
+            out.append((points, rgba(WHITE_PAINT, alpha * mark["shade"] * far_fade(y) * side_fade(points[..., 0]))))
+    return out
+
+
+def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None, marks=()) -> list[Grid]:
     """The ground from the bottom to the top layer. Nothing here is guessed: a line the model does not see is not drawn."""
     lane = max(2.4, min(4.6, state.lane_width_m or 3.5))
     lines = []
@@ -632,7 +702,7 @@ def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float
             out.append(ribbon(eye, line, 0.06, color, 0.95))
         else:
             out.append(dashed(eye, line, odometer_m, color))
-    # Road marks (crosswalk, stop line, arrows) found by a Jetson belong here, above the lines and below the path.
+    out.extend(paint_grids(eye, marks))
     path = path_grid(eye, state, stop_m)
     if path is not None:
         out.append(path)
