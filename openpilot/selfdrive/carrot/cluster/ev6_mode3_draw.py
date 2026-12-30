@@ -3,9 +3,10 @@
 Used while ClusterHudScreenMode is 8 (cluster_config.CLUSTER_SCREEN_MODE_EV6_MODE3); the P and R screens go first. The hooks in
 cluster_renderer.py call prepare() before a frame's render target is bound - the whole screen is drawn there at twice the
 panel's size, for smooth edges - and draw() inside it. Whatever goes wrong here gives the frame back to the normal driving
-screen for RETRY_S. Every picture is drawn by this file, except the cars: ours is the 3D model that is there already, the others
-are grey clay ones (v29: ev6_clay_car.npz, made by tools/gen_clay_vehicles.py of leehyuk1108/carrotpilot, MIT License as in
-ev6_mode3.py; `touch /data/ev6_clay_off` for the coloured models). The map at the right (v29): ev6_mode3_map.py.
+screen for RETRY_S. Every picture is drawn by this file, except the cars: ours and, since v39, the others
+are the 3D models that are there already. Grey clay ones are the trucks, motorcycles and people, and all of them after
+`touch /data/ev6_clay_on` (v29: ev6_clay_car.npz, made by tools/gen_clay_vehicles.py of leehyuk1108/carrotpilot, MIT License as in
+ev6_mode3.py). The map at the right (v29): ev6_mode3_map.py.
 """
 from __future__ import annotations
 
@@ -33,10 +34,11 @@ MAX_GLYPHS = 900
 MAX_VERTICES = 24000
 MAX_MAP_VERTICES = 60000
 CLAY_FILE = Path(__file__).resolve().parent / "assets/ev6_clay_car.npz"
-CLAY_OFF = Path("/data/ev6_clay_off")
+CLAY_ON = Path("/data/ev6_clay_on")
 OTHERS_FILE = CLAY_FILE.with_name("ev6_clay_others.npz")      # v32, only on a Jetson: a truck, a motorcycle, a person
 SIZES = {"car": (1.9, 4.6, 1.6), "truck": (2.4, 7.0, 2.9), "moto": (0.85, 2.0, 1.7), "ped": (0.65, 0.4, 1.75)}   # width, length, height
 CLAY, CLAY_LEAD = (190, 179, 164), (232, 222, 208)
+COOL, COOL_LEAD = (150, 156, 164), (182, 188, 196)      # the same beside the coloured cars
 
 
 def color(rgb, alpha: float = 1.0) -> rl.Color:
@@ -90,8 +92,6 @@ class Ground:
 
 def clay_model(file=CLAY_FILE, name=""):
     """The grey car (or another road user) as a model of 1 x 1 x 1 m (x right, y ahead, z up) like the others, or None."""
-    if os.path.exists(CLAY_OFF):      # not CLAY_OFF.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
-        return None
     try:
         with np.load(file) as f:
             points = f[name + "points"].astype(np.float32) * (float(f[name + "scale"]) / 32767.0)
@@ -132,7 +132,8 @@ class Screen:
         self.ground, self.map_ground = Ground(), Ground(MAX_MAP_VERTICES)
         self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
         self.map_retry = -math.inf
-        self.clay = clay_model()
+        # not CLAY_ON.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
+        self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
         self.kinds = M.Kinds()                        # v37
         self.marks: list[dict] = []                   # v38: painted on the road
         self.others: dict | None = None               # v32: their models, once somebody is found
@@ -331,7 +332,7 @@ class Screen:
                 out.append((box, middle, right))
         others, found = getattr(cr, "EV6_OTHERS", None), None
         self.marks = []
-        if others is not None and self.clay is not None:
+        if others is not None:
             try:
                 found = others.view(state.speed_kph / 3.6)
                 self.marks = others.paint()
@@ -377,7 +378,8 @@ class Screen:
             up = rl.Vector3(0.0, 0.0, 1.0)
             others = [v for v in vehicles if (self.others or {}).get(getattr(v[0], "kind", "car")) is not None]
             for box, middle, right in others:
-                paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else CLAY_LEAD if box.primary else CLAY
+                plain, lead = (COOL, COOL_LEAD) if self.clay is None else (CLAY, CLAY_LEAD)
+                paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else lead if box.primary else plain
                 shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade
                 place, size = M.drawn(box, middle)
                 rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, place, 0.0), up,
@@ -403,7 +405,7 @@ class Screen:
                         warning = tuple(box.body_color[:3])        # comes towards us or crosses
                     painted = r._set_other_paint(index, warning) or warning is None
                     yaw = math.degrees(math.atan2(-box.forward_x, box.forward_y))
-                    shade = 0.45 + 0.55 * float(M.far_fade(middle))  # into the dark far away; a car seen through looks broken
+                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0)  # into the dark far away; a car seen through looks broken
                     tint = [c * shade for c in (M.WHITE if painted else warning)]
                     place, size = M.drawn(box, middle)
                     rl.draw_model_ex(r._other_vehicle_models[index], rl.Vector3(right, place, 0.0), up, yaw,

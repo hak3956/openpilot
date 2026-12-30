@@ -358,15 +358,11 @@ CAR_SCALE = 0.9                                   # cars are drawn a little smal
 NOSE_M = REAR_M + (FRONT_M - REAR_M) * CAR_SCALE
 KIND_SCALE = {"moto": 1.05, "ped": 1.15}          # as big as they are they would hardly be seen
 TILT = math.radians(23.0)                         # the camera's own axis, from behind
-LEVEL = math.radians(36.0)                        # looking down more than this at our car, it begins to turn to that
+LEVEL = math.radians(36.0)                        # it never looks down more than this at our car
 BUMPER_Y, HORIZON_Y = (408.0, 370.0), (46.0, 70.0)     # with nothing under our car, and with the arrival or an alert there
 HORIZON_UP, HORIZON_DOWN = (16.0, 2.0), 14.0      # what the speed makes of that, at most
-OVER = (0.14, math.radians(50.0)), (0.22, math.radians(47.0))      # at a stop: from high up
 
 STOP_KPH, STOP_AFTER_S = 1.0, 1.5
-GO_KPH, GO_AFTER_S, GO_AT_ONCE_KPH = 3.0, 0.4, 8.0
-STAY_S = 3.0                                      # after a change none for this long, unless we are clearly off already
-STOP_RATE, GO_RATE = 4.744 / 2.0, 4.744 / 1.8     # a critically damped spring is 95 % there after 4.744 / its rate
 SLOW_S = 2.5                                      # what speed and width ask for on the way
 SPEED_ZOOM = ((0.0, 0.82), (30.0, 0.90), (55.0, 1.0), (80.0, 1.14), (110.0, 1.35))
 WIDTH_ZOOM = ((3.5, 0.90), (7.0, 0.95), (10.5, 1.0), (14.0, 1.07), (17.5, 1.14))
@@ -385,7 +381,7 @@ class Eye:
 
     def __init__(self, ln: float, pitch: float, yaw: float, bumper: float) -> None:
         # From behind its axis always points as far down, whatever it looks at; the further down that is the more it turns to it
-        off = pitch - TILT if pitch <= LEVEL else (LEVEL - TILT) * (1.0 - float(smooth((pitch - LEVEL) / (math.pi / 2 - LEVEL))))
+        off = pitch - TILT
         away = FOCAL / BUMPER_SCALE * math.exp(ln) / math.cos(off)
         tilt = pitch - off
         ct, st, cy, sy = math.cos(tilt), math.sin(tilt), math.cos(yaw), math.sin(yaw)
@@ -413,12 +409,10 @@ class Eye:
 
 
 class AutoView:
-    """Where the camera stands: behind our car on the way, over it at a stop, further away the faster we drive and the wider the road is."""
+    """Where the camera stands: behind our car, at a stop too (v39), further away the faster we drive and the wider the road is."""
 
     def __init__(self) -> None:
-        self.stopped: bool | None = None
-        self.top = self.top_speed = 0.0
-        self.since, self.slow_for, self.go_for = STAY_S, 0.0, 0.0
+        self.slow_for = 0.0
         self.slow: np.ndarray | None = None      # ln, pitch, yaw
         self.bend = 0.0
         self.last: float | None = None
@@ -427,19 +421,7 @@ class AutoView:
         dt = 0.0 if self.last is None else min(0.3, max(0.0, now - self.last))
         self.last = now
         kph = ego_kph(state)
-        if self.stopped is None:                 # the first speed decides, without a move
-            self.stopped = kph < STOP_KPH
-            self.top = float(self.stopped)
-        self.since += dt
         self.slow_for = self.slow_for + dt if kph < STOP_KPH else 0.0
-        self.go_for = self.go_for + dt if kph > GO_KPH else 0.0
-        if (self.go_for >= GO_AFTER_S and (self.since >= STAY_S or kph > GO_AT_ONCE_KPH)) if self.stopped else \
-                (self.slow_for >= STOP_AFTER_S and self.since >= STAY_S):
-            self.stopped, self.since = not self.stopped, 0.0
-        target, rate = float(self.stopped), STOP_RATE if self.stopped else GO_RATE
-        away = self.top - target
-        push, fade = self.top_speed + rate * away, math.exp(-rate * dt)
-        self.top, self.top_speed = target + (away + push * dt) * fade, (self.top_speed - rate * push * dt) * fade
 
         line = way(state.model_path)
         aim = np.array([between_points(SPEED_ZOOM, kph) * between_points(WIDTH_ZOOM, road_width(state)),
@@ -447,15 +429,14 @@ class AutoView:
         aim[0] = math.log(min(1.27, max(0.8, aim[0])))
         self.slow = aim if self.slow is None else self.slow + (aim - self.slow) * (1.0 - math.exp(-dt / SLOW_S))
         # slower than 8 km/h it stays as far round as it is, and at a stop it is straight again
-        turn, follow = (0.0, 1.0) if self.stopped else (bend_turn(state, line, kph), min(1.0, max(0.0, (kph - 8.0) / 8.0)))
+        turn, follow = (0.0, 1.0) if self.slow_for >= STOP_AFTER_S else (bend_turn(state, line, kph), min(1.0, max(0.0, (kph - 8.0) / 8.0)))
         self.bend += (turn - self.bend) * (1.0 - math.exp(-dt * follow / 0.7))
 
         k = float(smooth(low))
         bumper, horizon, up = (a + (b - a) * k for a, b in (BUMPER_Y, HORIZON_Y, HORIZON_UP))
         most, usual, least = (min(LEVEL, TILT + math.atan((bumper - y) / FOCAL - math.tan(TILT))) for y in (horizon - up, horizon, horizon + HORIZON_DOWN))
         drive = np.array([self.slow[0], min(most, max(least, usual + self.slow[1])), self.slow[2] + self.bend])
-        over = np.array([OVER[0][0] + (OVER[1][0] - OVER[0][0]) * k, OVER[0][1] + (OVER[1][1] - OVER[0][1]) * k, 0.0])
-        return Eye(*(drive + (over - drive) * min(1.0, max(0.0, self.top))), bumper)
+        return Eye(*drive, bumper)
 
 
 def road_width(state) -> float:
@@ -727,14 +708,16 @@ def drawn(box, middle: float) -> tuple[float, tuple[float, float, float]]:
 
 class Other:
     """Somebody the Jetson has found (v32), with what is drawn of a cluster_scene.VehicleBox."""
-    __slots__ = ("kind", "width_m", "length_m", "height_m", "forward_x", "forward_y", "primary", "cut_in", "body_color", "shade")
+    __slots__ = ("kind", "width_m", "length_m", "height_m", "forward_x", "forward_y", "primary", "cut_in", "body_color", "shade",
+                 "model_key", "label", "source")
 
-    def __init__(self, kind: str, size, forward=(0.0, 1.0), box=None, shade: float = 1.0) -> None:
+    def __init__(self, kind: str, size, forward=(0.0, 1.0), box=None, shade: float = 1.0, number: int = 0) -> None:
         self.kind, self.shade = kind, shade
         self.width_m, self.length_m, self.height_m = size
         self.forward_x, self.forward_y = forward if box is None or not box.primary else (box.forward_x, box.forward_y)
         self.primary, self.cut_in = box is not None and box.primary, box is not None and box.cut_in
         self.body_color = (255, 255, 255) if box is None else box.body_color
+        self.model_key, self.label, self.source = number, "", "picture"       # which of the coloured cars: always the same one
 
 
 class Kinds:
@@ -815,7 +798,7 @@ def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None,
         double = any(abs(middle - m) < 0.5 * (size[1] + box.length_m) + 1.0 and abs(one["y"] - r) < 0.5 * (size[0] + box.width_m)
                      for box, m, r in vehicles)
         if not double and NEAR_M < middle < 110.0 and abs(one["y"]) < 9.0:
-            out.append((Other(one["kind"], size, forward, None, one["shade"]), middle, one["y"]))
+            out.append((Other(one["kind"], size, forward, None, one["shade"], int(one.get("id", 0))), middle, one["y"]))
     return out
 
 
