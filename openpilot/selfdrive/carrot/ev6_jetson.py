@@ -72,7 +72,7 @@ def web_text(address: str | None) -> str:
   access = web_access()
   if access is None:
     return "웹 3D 화면: 꺼짐"
-  return f"웹 3D 화면: 켜짐, 주소 http://{address or '젯슨주소'}:{WEB_PORT} , PIN {access[0]}"
+  return f"웹 3D 화면: 켜짐, 주소 http://ev6.local:{WEB_PORT} , PIN {access[0]}\n  이름으로 안 열리면 http://{address or '젯슨주소'}:{WEB_PORT}"
 
 
 # --- sent along with the display snapshot -------------------------------------------------------------------------------------
