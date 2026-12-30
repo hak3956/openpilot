@@ -5,7 +5,7 @@ Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jets
 - the display snapshot that goes to the Jetson anyway also has the battery %, the position (for the map and the weather) and which of
   them are switched off (extras(), called by tools/jetlink/hud_protocol.py);
 - while the car is parked, ev6_ha_bridge.py starts `auto` now and then: it installs or updates the package on the Jetson over SSH.
-  The HUD that is running goes on; the new one is used from the next power-on of the Jetson.
+  Then the HUD is started anew, once and only while the car is parked (v40), which takes about 10 s.
 
 usage: python3 ev6_jetson.py key       this comma's public key, as the setup.json for the Jetson's card
                              install [address] [--now]   install at once; --now restarts the HUD (only while parked)
@@ -28,6 +28,7 @@ import time
 
 HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
 ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
+RESTARTED = HOME / "restarted"                # v40: for what the HUD was started anew last
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
 SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
 CARS_ON = HOME / "cars"                       # v32
@@ -278,6 +279,24 @@ def bring_up_to_date(address: str) -> tuple[dict, list[str]]:
   return state, sent
 
 
+def runs_another(state: dict) -> bool:
+  """v40: the package that is there is not the one on the panel (one from before v40 does not say which it is)."""
+  running = state.get("running") or {}
+  return bool(state.get("fits") and running and running.get("package") != state.get("package"))
+
+
+def start_anew(address: str, state: dict, sent: list[str]) -> bool:
+  """v40: has the panel show what is new. For the same thing never twice, whatever comes of it; never while the car is driven."""
+  if not state.get("fits") or not (sent or runs_another(state)):
+    return False
+  what = json.dumps([state.get("package"), state.get("files")], sort_keys=True)
+  if RESTARTED.exists() and RESTARTED.read_text() == what or not parked_now():
+    return False
+  RESTARTED.write_text(what)
+  remote(address, "restart", timeout=90.0)
+  return True
+
+
 def parked_now() -> bool:
   """Off, or in P and standing still."""
   from openpilot.cereal import messaging
@@ -302,6 +321,8 @@ def describe(state: dict) -> str:
   running = state.get("running") or {}
   if running:
     lines.append("지금 화면: " + ("EV6 HUD" if running.get("shown") == "ev6" else f"순정 HUD ({running.get('reason')})"))
+  if runs_another(state):
+    lines.append("새 버전은 저장됐고, 아직 이전 화면이 돌고 있습니다. P 에 두면 곧 바뀝니다 (바로 하려면 install --now).")
   files = state.get("files", {})
   lines.append(f"주차 사진: {'있음' if 'park_car.png' in files else '없음'}, 지도: {'있음' if 'kr-roads.pmtiles' in files else '없음'}")
   if CARS_ON.exists():
@@ -350,8 +371,11 @@ def run(arguments: list[str]) -> int:
     KNOWN.unlink(missing_ok=True)
     print("다음 연결 때 젯슨을 새로 기억합니다.")
   elif action == "auto":
-    state, sent = bring_up_to_date(find_address(None))
+    address = find_address(None)
+    state, sent = bring_up_to_date(address)
     note({"sent": sent, "state": state})
+    if start_anew(address, state, sent):
+      note({"sent": sent, "state": state, "restarted": True})
   elif action == "install":
     if not parked_now():
       raise Problem("주차(P) 상태에서만 할 수 있습니다.")
@@ -373,7 +397,8 @@ def run(arguments: list[str]) -> int:
     print("자동 설치: " + ("켜짐" if ON.exists() else "꺼짐"))
     if LAST.exists():
       last = json.loads(LAST.read_text())
-      print(f"마지막 작업 {last.get('time')}: " + (last.get("error") or ", ".join(last.get("sent") or []) or "보낼 것 없음"))
+      print(f"마지막 작업 {last.get('time')}: " + (last.get("error") or ", ".join(last.get("sent") or []) or "보낼 것 없음") +
+            (" (HUD 다시 시작함)" if last.get("restarted") else ""))
     print(describe(state_of(find_address(given))))
   elif action == "remove":
     ON.unlink(missing_ok=True)
