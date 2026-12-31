@@ -118,6 +118,16 @@ def overspeed(state, sign: Sign | None, metric: bool = True) -> bool:
     return sign is not None and sign.limit is not None and speed > sign.limit
 
 
+STOP_LAMP = [-math.inf, False]       # v50: when the car said last whether its stop lights are on, and whether; jetson/ev6_jetson_hud.py
+
+
+def stop_lights(state) -> bool:
+    """Also when it slows down by its motors alone: the car says so itself. If it does not, by how it slows down."""
+    if time.monotonic() - STOP_LAMP[0] < 1.0:
+        return STOP_LAMP[1]
+    return bool(state.brake > 0.02 or state.accel_mps2 < -0.9 or (state.speed_kph < 1.0 and state.cruise_display_state == "engaged"))
+
+
 def ego_kph(state) -> float:
     kph = state.speed_kph if state.display_speed_kph is None else state.display_speed_kph
     return kph if math.isfinite(kph) else 0.0

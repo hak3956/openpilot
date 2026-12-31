@@ -328,7 +328,7 @@ class Screen:
         eye, vehicles = self.look(state, now, low)      # may build meshes: before the target is bound
         fine = self.fine if cr.ego_model_name(state.car_fingerprint) == "ev6" else None
         if fine is not None:
-            fine.draw(eye)
+            fine.draw(eye, signal_lights, M.stop_lights(state), M.ego_kph(state))
         rl.begin_texture_mode(self.target)
         try:
             rl.clear_background(color(M.BG))
