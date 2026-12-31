@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
@@ -346,7 +347,8 @@ def going(state) -> tuple[bool, bool]:
 
 
 class Slowly:
-    """v43: the traffic light, crosswalks and stop lines are shown only while we drive slowly; faster they are more often wrong than of use."""
+    """v43: the traffic light, and the crosswalks and stop lines that ev6_cars.py finds, are shown only while we drive slowly; faster they are more
+    often wrong than of use. Those of ev6_road.py are shown at any speed at which it looks for them, up to 86 km/h (v44)."""
 
     ON_KPH, OFF_KPH, FADE_S = 40.0, 45.0, 0.4
 
@@ -359,7 +361,7 @@ class Slowly:
         self.share = float(self.on) if first else approach(self.share, float(self.on), dt, self.FADE_S)
 
     def marks(self, marks: list) -> list:
-        """The lane posts stay: they stand along fast roads too."""
+        """marks: of ev6_cars.py. The lane posts stay: they stand along fast roads too."""
         return [m if m["kind"] == "post" else {**m, "shade": m["shade"] * self.share} for m in marks if m["kind"] == "post" or self.share > 0.0]
 
 
@@ -526,7 +528,7 @@ class Paints:
 
     def __init__(self) -> None:
         self.colors = [np.array(WHITE_PAINT, float) for _ in range(2)]
-        self.codes, self.unknown = [10, 10], [0.0, 0.0]
+        self.codes, self.unknown = [10, 10], [math.inf, math.inf]
 
     def update(self, state, dt: float) -> None:
         for mark in state.lanes:
@@ -539,6 +541,11 @@ class Paints:
                 self.codes[i] = code or 10
         for i, code in enumerate(self.codes):
             self.colors[i] += (np.array(PAINTS[code // 10], float) - self.colors[i]) * (1.0 - math.exp(-3.0 * dt / PAINT_FADE_S) if dt else 1.0)
+
+
+    def told(self, side: int) -> bool:
+        """Whether our car's own camera tells of the line on that side."""
+        return self.unknown[side] <= PAINT_KEPT_S
 
 
 def way(points, shift: float = 0.0) -> tuple[np.ndarray, np.ndarray] | None:
@@ -619,7 +626,7 @@ def ribbons(eye: Eye, line, half_m: float, color, alpha: float, gaps=(), aside: 
     return out
 
 
-def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 0.0, gaps=()) -> Grid:
+def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 0.0, gaps=(), shade: float = 1.0) -> Grid:
     """Strokes which pass by as we drive: one ribbon that cannot be seen between them."""
     end = min(float(line[0][-1]), 100.0)
     first = eye.near - DASH_M
@@ -629,7 +636,7 @@ def dashed(eye: Eye, line, odometer_m: float, color=WHITE_PAINT, aside: float = 
     if not len(starts):
         return np.empty((0, 2, 2)), np.empty((0, 2, 4))
     a, b = np.clip(starts, eye.near, end), np.clip(starts + DASH_M, eye.near, end)
-    points, colors = ribbon(eye, line, 0.08, color, 0.92, (a[:, None] + (b - a)[:, None] * np.array([0.0, 0.0, 0.5, 1.0, 1.0])).reshape(-1), aside)
+    points, colors = ribbon(eye, line, 0.08, color, 0.92 * shade, (a[:, None] + (b - a)[:, None] * np.array([0.0, 0.0, 0.5, 1.0, 1.0])).reshape(-1), aside)
     colors[0::5, :, 3] = colors[4::5, :, 3] = 0.0
     return points, colors
 
@@ -673,6 +680,39 @@ def path_grid(eye: Eye, state, stop_m: float | None) -> Grid | None:
 
 
 BAR_M, BAR_EVERY_M = 0.5, 1.0
+PAINT_NAMES = {"white": WHITE_PAINT, "yellow": YELLOW_PAINT, "blue": BLUE_PAINT}
+GUIDES = {"pink": (232, 96, 150), "green": (66, 190, 110)}
+
+
+def shape_parts(mark) -> np.ndarray:
+    """v44: an arrow, a sign or a stripe of hatched ground (jetson/ev6_road.py) as n x 4 corners x (ahead, right), as it lies there now."""
+    p = np.asarray(mark["parts"], float).reshape(-1, 4, 2)
+    turned = -mark["way"]
+    return np.stack([mark["x"] + p[..., 0] - p[..., 1] * turned, mark["y"] + p[..., 1] + p[..., 0] * turned], axis=-1)
+
+
+def shape_grids(eye: Eye, mark) -> list[Grid]:
+    out, alpha = [], (0.5 if mark.get("faint") else 0.85) * mark["shade"]
+    for corners in shape_parts(mark):
+        if corners[:, 0].max() <= eye.near + 0.05 or corners[:, 0].min() > 90.0:
+            continue
+        ahead, right = np.maximum(corners[[[0, 1], [3, 2]], 0], eye.near), corners[[[0, 1], [3, 2]], 1]
+        points = eye.project(right, ahead)
+        out.append((points, rgba(PAINT_NAMES.get(mark["color"], WHITE_PAINT), alpha * far_fade(ahead) * side_fade(points[..., 0]))))
+    return out
+
+
+def both(ours: list, road: list) -> list:
+    """v44: the marks of ev6_cars.py and those of ev6_road.py. A crosswalk or stop line that both have found is drawn as the first tells it."""
+    out = list(ours)
+    for one in road:
+        if one["kind"] in ("walk", "stop"):
+            seen = max((m["shade"] for m in ours if m["kind"] == one["kind"] and abs(m["x"] - one["x"]) < 6.0), default=0.0)
+            if seen >= 1.0:
+                continue
+            one = {**one, "shade": one["shade"] * (1.0 - seen)}
+        out.append(one)
+    return out
 
 
 def paint_grids(eye: Eye, marks) -> list[Grid]:
@@ -680,6 +720,9 @@ def paint_grids(eye: Eye, marks) -> list[Grid]:
     out = []
     for mark in marks:
         if mark["kind"] == "post":
+            continue
+        if mark["kind"] == "shape":
+            out.extend(shape_grids(eye, mark))
             continue
         slope, c = math.tan(mark["way"]), math.cos(mark["way"])
         left, right = mark["y"] + mark["left"] * c, mark["y"] + mark["right"] * c
@@ -783,31 +826,89 @@ def road_gaps(junctions):
     return (*sides, [one.box for one in junctions if one.box is not None], min(ends) if ends else None)
 
 
-def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None, marks=(), junctions=()) -> list[Grid]:
-    """The ground from the bottom to the top layer. Nothing here is guessed: a line the model does not see is not drawn."""
-    lines, left, right = road_lines(state)
+def beyond(line, lines):
+    """A line of the seen road (v44), which ends 60 m ahead, goes on as the driving model's line beside us does."""
+    ours = next((one for one, mark in lines if mark.width == 7), None)
+    ahead, right = line
+    if ours is None or ours[0][-1] <= ahead[-1] + 1.0:
+        return line
+    more = np.linspace(ahead[-1], min(float(ours[0][-1]), 110.0), 5)[1:]
+    return np.concatenate([ahead, more]), np.concatenate([right, right[-1] + np.interp(more, *ours) - np.interp(ahead[-1], *ours)])
+
+
+def whole_road(state, paints: Paints, junctions=(), road=None) -> SimpleNamespace:
+    """What there is of the road, for this screen and for the page in a browser, places as (ahead, right). road: ev6_road.Roads.look(). As far as
+    that is there (its share) it takes the place of the lines that the driving model sees; nothing is guessed that neither of them sees.
+    lines: from left to right (number, line, color, kind: 0 dashed, 1 solid, 4 double, 5 double with a dashed one on the side `side`,
+    shade, gaps), ground: its left and right end or None, kerbs: (line or None, gaps, shade) each, end, guides: (number, line, color, shade)"""
+    model, left, right = road_lines(state)
     gaps_left, gaps_right, gaps, end = road_gaps(junctions)
     left, right = without(left, gaps_left), without(right, gaps_right)
-    out = []
-    a, b = left or (lines[0][0] if lines else None), right or (lines[-1][0] if lines else None)
-    if a is not None and b is not None:
-        out.append(between(eye, a, b, ROAD, ROAD_ALPHA, end))
-    out.extend(side_road_grids(eye, junctions))
-    for edge, own in ((left, gaps_left), (right, gaps_right)):
-        if edge is not None:
-            out.extend(ribbons(eye, edge, 0.09, EDGE, 0.5, own))
-    for line, mark in lines:
+    share = 0.0 if road is None else road.share
+    lines, guides = [], []
+    for n, (line, mark) in enumerate(model if share < 1.0 else ()):
         ours = mark.width == 7                                       # the lines beside us, which our car's camera tells of
         side = int(mark.offset > state.ego_lane_offset)
         color, kind = (paints.colors[side], paints.codes[side] % 10) if ours else (WHITE_PAINT, 0)
-        inner = -0.15 if side else 0.15
-        if ours and kind in (4, 5, 6):
-            out.extend(ribbons(eye, line, 0.06, color, 0.95, gaps, -inner))
-            out.extend([dashed(eye, line, odometer_m, color, inner, gaps)] if kind == 5 else ribbons(eye, line, 0.06, color, 0.95, gaps, inner))
-        elif mark.style == "solid":
-            out.extend(ribbons(eye, line, 0.06, color, 0.95, gaps))
+        if not (ours and kind in (4, 5, 6)):
+            kind = int(mark.style == "solid")
+        lines.append(SimpleNamespace(number=n, line=line, color=color, kind=kind, side=side if ours else -1, shade=1.0 - share, gaps=gaps))
+    seen = []
+    for one in road.lines if share > 0.0 else ():
+        side, color, kind = one.side, PAINT_NAMES.get(one.color, WHITE_PAINT), one.kind
+        if one.place in (0, 1) and paints.told(one.place):           # it knows them better, above all in the dark
+            code = paints.codes[one.place] % 10
+            color = paints.colors[one.place]
+            side, kind = (one.place, code) if code in (0, 1, 4, 5, 6) else (side, kind)
+        line = beyond((road.ahead, one.right), model)
+        own = [gap for gap in ((-100.0, one.begin), (one.end, 1000.0)) if gap[1] > gap[0] and gap[0] < 200.0]
+        lines.append(SimpleNamespace(number=1000 + one.number, line=line, color=color, kind=kind, side=side, shade=share * one.shade,
+                                     gaps=sorted([*gaps, *road.open, *own]) if own or road.open else gaps))
+        if one.shade > 0.3:
+            seen.append((one.place, line))
+    ends = [left or (model[0][0] if model else None), right or (model[-1][0] if model else None)]
+    kerbs = [(left, gaps_left, 1.0), (right, gaps_right, 1.0)]
+    for i, sign in ((0, -1.0), (1, 1.0)):
+        if not seen:
+            break
+        line = (min if sign < 0 else max)(seen, key=lambda item: item[0])[1]
+        if ends[i] is None:
+            ends[i] = line
+            continue
+        ahead = np.unique(np.concatenate([line[0], ends[i][0][ends[i][0] <= line[0][-1]]]))
+        out, now = np.interp(ahead, *line) * sign + 0.25, np.interp(ahead, *ends[i]) * sign
+        if kerbs[i][0] is not None and float(np.interp(10.0, ahead, out - now)) > 0.6:     # there are lanes beyond what it took for the kerb
+            kerbs[i] = (kerbs[i][0], kerbs[i][1], 1.0 - share)
+        ends[i] = ahead, sign * (now + np.maximum(out - now, 0.0) * share)
+    for one in road.guides if share > 0.0 else ():
+        guides.append(SimpleNamespace(number=one.number, line=(road.ahead, one.right), color=GUIDES.get(one.color, GUIDES["pink"]), shade=share * one.shade))
+    return SimpleNamespace(lines=lines, ground=None if ends[0] is None or ends[1] is None else ends, kerbs=kerbs, end=end, guides=guides)
+
+
+def road_grids(eye: Eye, state, paints: Paints, odometer_m: float, stop_m: float | None, marks=(), junctions=(), road=None) -> list[Grid]:
+    """The ground from the bottom to the top layer. Nothing here is guessed: a line that is not seen is not drawn."""
+    there = whole_road(state, paints, junctions, road)
+    out = []
+    if there.ground is not None:
+        out.append(between(eye, *there.ground, ROAD, ROAD_ALPHA, there.end))
+    out.extend(side_road_grids(eye, junctions))
+    for edge, own, shade in there.kerbs:
+        if edge is not None and shade > 0.0:
+            out.extend(ribbons(eye, edge, 0.09, EDGE, 0.5 * shade, own))
+    for one in there.guides:
+        out.append(ribbon(eye, one.line, 0.24, one.color, 0.6 * one.shade, np.concatenate([[2.0], eye.rows[eye.rows > 2.0]])))
+    for one in there.lines:
+        inner, alpha = -0.15 if one.side > 0 else 0.15, 0.95 * one.shade
+        if alpha < 0.01:
+            continue
+        if one.kind in (4, 5, 6):
+            out.extend(ribbons(eye, one.line, 0.06, one.color, alpha, one.gaps, -inner))
+            out.extend([dashed(eye, one.line, odometer_m, one.color, inner, one.gaps, one.shade)] if one.kind == 5 else
+                       ribbons(eye, one.line, 0.06, one.color, alpha, one.gaps, inner))
+        elif one.kind == 1:
+            out.extend(ribbons(eye, one.line, 0.06, one.color, alpha, one.gaps))
         else:
-            out.append(dashed(eye, line, odometer_m, color, gaps=gaps))
+            out.append(dashed(eye, one.line, odometer_m, one.color, gaps=one.gaps, shade=one.shade))
     out.extend(paint_grids(eye, marks))
     path = path_grid(eye, state, stop_m)
     if path is not None:

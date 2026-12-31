@@ -10,6 +10,7 @@ Nothing happens until `on` (or `install`) was used once; it makes /data/ev6_jets
 usage: python3 ev6_jetson.py key       this comma's public key, as the setup.json for the Jetson's card
                              install [address] [--now]   install at once; --now restarts the HUD (only while parked)
                              cars on | cars off          people, two-wheelers, cars and trucks in mode 3, found by the Jetson (v32)
+                             road on | road off          with those: all lanes, arrows and more as painted (v44); on unless switched off
                              web on | web off | web new   the road in 3D in a browser of a phone or tablet in the same Wi-Fi (v41);
                                                          new: another PIN, whoever was let in must enter it again
                              status [address] | on | off | remove [address] | forget (after the card was written again)
@@ -36,6 +37,7 @@ RESTARTED = HOME / "restarted"                # v40: for what the HUD was starte
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
 SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
 CARS_ON = HOME / "cars"                       # v32
+ROAD_OFF = HOME / "road-off"                  # v44
 CARS_NAMES = ("yolox_tiny.1.trt10.3.0.engine", "yolox_tiny.2.trt10.3.0.engine")
 CARS_FROM = Path(__file__).resolve().with_name("ev6_cars")
 BATTERY_OFF, WEATHER_OFF, MAP_OFF = Path("/data/ev6_battery_off"), Path("/data/ev6_weather_off"), Path("/data/ev6_map_off")
@@ -85,7 +87,7 @@ class Sender:
   def value(self, now: float) -> dict:
     if now >= self.look_at:
       self.look_at = now + 2.0
-      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists(),
+      self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists(), "road": not ROAD_OFF.exists(),
                     "web": web_access()}
     self.sm.update(0)
     p = self.position(self.sm)
@@ -94,6 +96,7 @@ class Sender:
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
             "clock": clock, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
+            "road": self.flags.get("road", True),
             "web": self.flags.get("web")}
 
 
@@ -364,8 +367,10 @@ def describe(state: dict) -> str:
     lines.append("차종 표시: 켜짐, " + ("젯슨에 아직 파일이 없습니다" if not there else f"중단됨 ({cars['off']})" if "off" in cars else
                  f"대기 중 ({cars['waits']})" if "waits" in cars else "찾는 중" if cars.get("looks") == "yes" else
                  f"못 찾는 중 ({cars['looks']})" if "looks" in cars else "아직 시작 전"))
+    road = state.get("road") or {}
+    lines.append("도로 전체 표시: " + ("꺼짐" if ROAD_OFF.exists() else f"찾는 중 (사진 한 장에 {road['ms']} ms, 오류 {road['faults']}번)" if "ms" in road else "아직 시작 전"))
   else:
-    lines.append("차종 표시: 꺼짐")
+    lines.append("차종 표시: 꺼짐 (도로 전체 표시도 함께 꺼집니다)")
   return "\n".join(lines)
 
 
@@ -401,6 +406,14 @@ def run(arguments: list[str]) -> int:
     else:
       CARS_ON.unlink(missing_ok=True)
       print("차종 표시를 껐습니다. 몇 초 뒤에 멈춥니다.")
+  elif action == "road" and given in ("on", "off"):
+    HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if given == "on":
+      ROAD_OFF.unlink(missing_ok=True)
+      print("도로 전체 표시를 켰습니다." + ("" if CARS_ON.exists() else " 차종 표시(cars on)도 켜야 보입니다."))
+    else:
+      ROAD_OFF.touch()
+      print("도로 전체 표시를 껐습니다. 몇 초 뒤에 v43 처럼 주행 모델의 차선만 보입니다.")
   elif action == "web" and given in ("on", "off", "new"):
     if given == "new" or given == "on" and web_access() is None:
       web_set(True)

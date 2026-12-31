@@ -138,6 +138,7 @@ class Screen:
         self.kinds = M.Kinds()                        # v37
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
+        self.road = None                              # v44: the road as its paint shows it
         self.slowly = M.Slowly()                      # v43
         self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
@@ -332,7 +333,7 @@ class Screen:
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
-                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, self.path_end(vehicles), self.marks, self.junctions)
+                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, self.path_end(vehicles), self.marks, self.junctions, self.road)
                 for box, middle, right in vehicles:
                     place, (width, length, _) = M.drawn(box, middle)
                     grids.append(self.shadow(eye, right, place, width, length))
@@ -399,6 +400,17 @@ class Screen:
                 print(f"EV6 cars: switched off, {exc!r}", flush=True)
                 others.stop()
                 cr.EV6_OTHERS = None
+        self.road, roads = None, getattr(cr, "EV6_ROADS", None)
+        if roads is not None:                           # v44
+            try:
+                self.road = roads.look(state.speed_kph / 3.6)
+                self.marks = M.both(self.marks, roads.paint())
+            except Exception as exc:
+                if os.environ.get("EV6_MODE3_STRICT"):
+                    raise
+                print(f"EV6 road: switched off, {exc!r}", flush=True)
+                roads.stop()
+                cr.EV6_ROADS, self.road = None, None
         if found or self.kinds.known:
             if self.others is None:
                 self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
@@ -916,6 +928,8 @@ def compose(renderer, state) -> bool:
             renderer._ev6_mode3.map.rest(now)
             if getattr(cr, "EV6_OTHERS", None) is not None:      # v32
                 cr.EV6_OTHERS.rest()
+            if getattr(cr, "EV6_ROADS", None) is not None:       # v44
+                cr.EV6_ROADS.rest()
         return False
     if now < getattr(renderer, "_ev6_mode3_retry", -math.inf):
         return False
