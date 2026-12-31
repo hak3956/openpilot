@@ -349,6 +349,17 @@ def parked_now() -> bool:
   return not sm["deviceState"].started or (sm.recv_frame["carState"] > 0 and str(cs.gearShifter) == "park" and abs(cs.vEgo) < 0.1)
 
 
+WAITS = {"for the driving model and a picture": "주행 모델과 사진을 기다림", "for pictures": "사진을 기다림", "late pictures": "사진이 늦게 옴",
+         "no lines from the driving model": "주행 모델의 차선이 아직 없음", "no calibration of the camera": "카메라 보정값이 아직 없음",
+         "no movement from the driving model": "주행 모델의 움직임 정보가 끊김", "old lines from the driving model": "주행 모델의 차선이 끊김",
+         "a gap in the movement": "움직임 정보가 잠깐 끊김"}          # ev6_road.py
+
+
+def ended(value: dict) -> str:
+  """v46: a search that has ended by itself is started again, but that is not as it should be"""
+  return f", 스스로 꺼졌다 켜짐 {value['ended'][0]}번 (코드 {value['ended'][1]})" if value.get("ended") else ""
+
+
 def describe(state: dict) -> str:
   if not state.get("package"):
     return "젯슨에 EV6 HUD 가 설치되어 있지 않습니다."
@@ -366,10 +377,10 @@ def describe(state: dict) -> str:
     there, cars = all(name in files for name in CARS_NAMES), state.get("cars") or {}
     lines.append("차종 표시: 켜짐, " + ("젯슨에 아직 파일이 없습니다" if not there else f"중단됨 ({cars['off']})" if "off" in cars else
                  f"대기 중 ({cars['waits']})" if "waits" in cars else "찾는 중" if cars.get("looks") == "yes" else
-                 f"못 찾는 중 ({cars['looks']})" if "looks" in cars else "아직 시작 전"))
+                 f"못 찾는 중 ({cars['looks']})" if "looks" in cars else "아직 시작 전") + ended(cars))
     road = state.get("road") or {}
     lines.append("도로 전체 표시: " + ("꺼짐" if ROAD_OFF.exists() else f"찾는 중 (사진 한 장에 {road['ms']} ms, 오류 {road['faults']}번)" if "ms" in road else
-                 f"중단됨 ({road['off']})" if "off" in road else f"대기 중 ({road['waits']})" if "waits" in road else "아직 시작 전"))
+                 f"중단됨 ({road['off']})" if "off" in road else f"대기 중 ({WAITS.get(road['waits'], road['waits'])})" if "waits" in road else "아직 시작 전") + ended(road))
   else:
     lines.append("차종 표시: 꺼짐 (도로 전체 표시도 함께 꺼집니다)")
   return "\n".join(lines)
