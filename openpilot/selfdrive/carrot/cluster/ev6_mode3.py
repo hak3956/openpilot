@@ -987,6 +987,35 @@ class Kinds:
         return out
 
 
+class Looks:
+    """v48: which of the coloured cars somebody is drawn as. That went by the number of whoever followed him: the radar and the picture have numbers of
+    their own, and give him a new one when they had lost him, so that an SUV became a van. Here it goes by his place."""
+    KEPT_S = 3.0              # so long he may be missing
+
+    def __init__(self) -> None:
+        self.known: list[dict] = []
+
+    def update(self, now: float, places: list) -> list:
+        """places: (ahead, to the right, his number) each; the number that he is drawn by"""
+        self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.KEPT_S]
+        pairs = sorted((abs(x - one["x"]) + 2.0 * abs(y - one["y"]), i, k) for i, (x, y, _) in enumerate(places) for k, one in enumerate(self.known)
+                       if abs(x - one["x"]) < 2.5 + 0.1 * max(x, 0.0) and abs(y - one["y"]) < 1.5)
+        met, taken = {}, set()
+        for _, i, k in pairs:
+            if i not in met and k not in taken:
+                met[i] = self.known[k]
+                taken.add(k)
+        out = []
+        for i, (x, y, number) in enumerate(places):
+            one = met.get(i)
+            if one is None:
+                one = dict(number=number)
+                self.known.append(one)
+            one.update(x=x, y=y, at=now)
+            out.append(one["number"])
+        return out
+
+
 def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0) -> list:
     """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
     keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""

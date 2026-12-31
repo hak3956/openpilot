@@ -10,6 +10,7 @@ ev6_mode3.py). The map at the right (v29): ev6_mode3_map.py.
 """
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import math
 import os
@@ -136,6 +137,7 @@ class Screen:
         # not CLAY_ON.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
         self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
         self.kinds = M.Kinds()                        # v37
+        self.looks = M.Looks()                        # v48
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
         self.road = None                              # v44: the road as its paint shows it
@@ -415,7 +417,24 @@ class Screen:
             if self.others is None:
                 self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
             out = M.joined(out, found or [], SIZES, self.kinds, time.monotonic())
+        out = self.same_looks(out)
         return sorted(out, key=lambda item: -item[1])
+
+    def same_looks(self, vehicles: list) -> list:
+        """v48: each stays the coloured car that he was"""
+        if not self.r._other_vehicle_models:
+            return vehicles
+        cars = [i for i, v in enumerate(vehicles) if getattr(v[0], "kind", "car") == "car"]
+        numbers = self.looks.update(time.monotonic(), [(vehicles[i][1], vehicles[i][2], self.r._other_model_index(vehicles[i][0])) for i in cars])
+        for i, number in zip(cars, numbers):
+            box, middle, right = vehicles[i]
+            if box.model_key != number:
+                if isinstance(box, M.Other):
+                    box.model_key = number
+                else:
+                    box = dataclasses.replace(box, model_key=number)
+                vehicles[i] = box, middle, right
+        return vehicles
 
     @staticmethod
     def shadow(eye: M.Eye, right, middle, width, length):
