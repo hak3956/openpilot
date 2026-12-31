@@ -142,6 +142,7 @@ class Screen:
         self.junctions: list = []                     # v41
         self.road = None                              # v44: the road as its paint shows it
         self.slowly = M.Slowly()                      # v43
+        self.calm = M.Light()                         # v51
         self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.fine = self.fine_car()
@@ -293,6 +294,7 @@ class Screen:
         self.anim.update(state, bool(self.r.is_metric), now, low)
         eye = self.anim.view.update(state, now, self.anim.low_a)
         self.slowly.update(M.ego_kph(state), dt)
+        self.calm.update(state, now)
         self.vehicles = self.road_users(state)
         self.junctions = self.side_roads(state, now, dt)
         return eye, self.vehicles
@@ -652,7 +654,7 @@ class Screen:
         if not self.slowly.on:                        # v43
             return 0, False, None
         told = getattr(state.navi_live, "traffic_light", None)
-        lit, held, left = {1: 1, 2: 2}.get(state.traffic_state, 0), False, None
+        lit, held, left = self.calm.shown, False, None
         if told is not None:
             if told.red_on:
                 lit, left = 1, told.red_s

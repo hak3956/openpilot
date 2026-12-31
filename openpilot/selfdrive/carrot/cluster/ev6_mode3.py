@@ -375,6 +375,29 @@ class Slowly:
         return [m if m["kind"] == "post" else {**m, "shade": m["shade"] * self.share} for m in marks if m["kind"] == "post" or self.share > 0.0]
 
 
+class Light:
+    """v51: the driving model's traffic light, calmly. It is no colour that is seen but what the model makes of how we shall drive: it comes and goes
+    many times a second or two, and slowing down for a turn to the right looks like a red light to it. So a colour counts once it has stayed, is kept
+    over short gaps, and is not shown while we signal to the right."""
+
+    COMES_S, GOES_S, PAUSE_S = 0.3, 1.0, 2.0
+
+    def __init__(self) -> None:
+        self.last, self.shown, self.heard, self.since = None, 0, 0, 0.0
+
+    def update(self, state, now: float) -> None:
+        heard = state.traffic_state if state.traffic_state in (1, 2) else 0
+        if going(state)[1]:
+            heard = self.shown = 0
+        if self.last is None or not 0.0 <= now - self.last < self.PAUSE_S:
+            self.shown, self.heard, self.since = heard, heard, now
+        self.last = now
+        if heard != self.heard:
+            self.heard, self.since = heard, now
+        if now - self.since >= (self.COMES_S if heard else self.GOES_S):
+            self.shown = heard
+
+
 # --- the camera (v36) ------------------------------------------------------------------------------------------------------
 # Metres: x to the right and y ahead of the model's origin (the device behind the windscreen), as modelV2 gives them.
 CENTER_X = 960.0
