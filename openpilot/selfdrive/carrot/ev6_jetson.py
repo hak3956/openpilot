@@ -368,7 +368,8 @@ def describe(state: dict) -> str:
                  f"대기 중 ({cars['waits']})" if "waits" in cars else "찾는 중" if cars.get("looks") == "yes" else
                  f"못 찾는 중 ({cars['looks']})" if "looks" in cars else "아직 시작 전"))
     road = state.get("road") or {}
-    lines.append("도로 전체 표시: " + ("꺼짐" if ROAD_OFF.exists() else f"찾는 중 (사진 한 장에 {road['ms']} ms, 오류 {road['faults']}번)" if "ms" in road else "아직 시작 전"))
+    lines.append("도로 전체 표시: " + ("꺼짐" if ROAD_OFF.exists() else f"찾는 중 (사진 한 장에 {road['ms']} ms, 오류 {road['faults']}번)" if "ms" in road else
+                 f"중단됨 ({road['off']})" if "off" in road else f"대기 중 ({road['waits']})" if "waits" in road else "아직 시작 전"))
   else:
     lines.append("차종 표시: 꺼짐 (도로 전체 표시도 함께 꺼집니다)")
   return "\n".join(lines)
