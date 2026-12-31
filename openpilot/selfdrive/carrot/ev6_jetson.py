@@ -13,10 +13,13 @@ usage: python3 ev6_jetson.py key       this comma's public key, as the setup.jso
                              road on | road off          with those: all lanes, arrows and more as painted (v44); on unless switched off
                              web on | web off | web new   the road in 3D in a browser of a phone or tablet in the same Wi-Fi (v41);
                                                          new: another PIN, whoever was let in must enter it again
+                             log [address]               v47: what happened, on both, in one file of /data/ev6_jetson/logs
                              status [address] | on | off | remove [address] | forget (after the card was written again)
 """
 from __future__ import annotations
 
+import base64
+import gzip
 import hashlib
 import ipaddress
 import io
@@ -32,6 +35,7 @@ import time
 
 HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
 ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
+LOGS, LOGS_KEPT = HOME / "logs", 10            # v47
 WEB, WEB_PORT = HOME / "web.json", 8088       # v41: {"pin": ..., "key": ...}
 RESTARTED = HOME / "restarted"                # v40: for what the HUD was started anew last
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
@@ -47,6 +51,36 @@ PARKED_S, AGAIN_S, LATER_S = 20.0, 60.0, 1800.0
 
 class Problem(Exception):
   """For the person at the keyboard."""
+
+
+def remember(text: str) -> None:
+  """v47: the comma's own part of the log. Never an exception."""
+  try:
+    LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = LOGS / "comma.log"
+    if path.exists() and path.stat().st_size > 200_000:
+      os.replace(path, path.with_suffix(".old"))
+    with path.open("a") as f:
+      f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {time.monotonic():9.1f} {text}\n")
+  except OSError:
+    pass
+
+
+def fetch_log(address: str, name: str) -> tuple[Path, list[str]]:
+  """(the file with everything, the Jetson's own lines)"""
+  value = remote(address, "log", timeout=120.0)
+  if not value.get("log"):
+    raise Problem("젯슨에 아직 기록 기능이 없습니다. 주차 중 자동 설치(v47)가 끝난 뒤 다시 하세요.")
+  text = gzip.decompress(base64.b64decode(value.pop("log"))).decode(errors="replace")
+  LOGS.mkdir(mode=0o700, parents=True, exist_ok=True)
+  own = "".join((LOGS / n).read_text(errors="replace") for n in ("comma.old", "comma.log") if (LOGS / n).exists())
+  path = LOGS / name
+  temporary = path.with_suffix(".new")
+  temporary.write_text(f"=== status {time.strftime('%Y-%m-%d %H:%M:%S')}, the comma's clock {time.monotonic():.1f} ===\n{describe(value)}\n\n=== comma ===\n{own}\n{text}")
+  os.replace(temporary, path)
+  for old in sorted(LOGS.glob("ev6-log-*.txt"))[:-LOGS_KEPT]:
+    old.unlink(missing_ok=True)
+  return path, text.split("\n===", 1)[0].splitlines()[1:]
 
 
 def web_access() -> list[str] | None:
@@ -95,7 +129,7 @@ class Sender:
     clock = at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec if at.tm_year >= 2025 else None
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
-            "clock": clock, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
+            "clock": clock, "date": time.strftime("%Y-%m-%d", at) if clock is not None else None, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
             "road": self.flags.get("road", True),
             "web": self.flags.get("web")}
 
@@ -123,6 +157,7 @@ def extras() -> dict:
     return {"ev6": _sender.value(now)}
   except Exception as exc:
     print(f"ev6_jetson: nothing sent for a while: {exc!r}", file=sys.stderr, flush=True)
+    remember(f"nothing sent to the Jetson for a minute: {exc!r}")
     _on, _look_at = False, now + 60.0
     return {}
 
@@ -186,6 +221,7 @@ def road_picture(name: str, frame, plain) -> bytes:
       return _picture.jpeg(frame) or plain(frame)
   except Exception as exc:
     print(f"ev6_jetson: the plain road picture for a while: {exc!r}", file=sys.stderr, flush=True)
+    remember(f"the plain road picture for a while: {exc!r}")
     _picture, _picture_at = None, now + 60.0
   return plain(frame)
 
@@ -450,6 +486,11 @@ def run(arguments: list[str]) -> int:
     note({"sent": sent, "state": state})
     if start_anew(address, state, sent):
       note({"sent": sent, "state": state, "restarted": True})
+    else:
+      try:
+        fetch_log(address, "latest.txt")       # v47: here it can be read without the Jetson
+      except (Problem, OSError, ValueError):
+        pass
   elif action == "install":
     if not parked_now():
       raise Problem("주차(P) 상태에서만 할 수 있습니다.")
@@ -467,6 +508,11 @@ def run(arguments: list[str]) -> int:
     else:
       print("젯슨 전원이 다음에 켜질 때부터 나옵니다 (바로 보려면 --now).")
     print(describe(state))
+  elif action == "log":
+    path, lines = fetch_log(find_address(given), time.strftime("ev6-log-%Y%m%d-%H%M%S.txt"))
+    told = [line for line in lines if "health:" not in line and "'looks': 'yes'" not in line]
+    print("\n".join(line[:160] for line in told[-12:]) or "아직 기록된 일이 없습니다.")
+    print(f"\n전체 기록: {path} ({path.stat().st_size / 1000:.0f} kB)")
   elif action == "status":
     print("자동 설치: " + ("켜짐" if ON.exists() else "꺼짐"))
     if LAST.exists():
