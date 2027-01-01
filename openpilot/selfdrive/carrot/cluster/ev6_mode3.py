@@ -1049,18 +1049,44 @@ def drawn(box, middle: float) -> tuple[float, tuple[float, float, float]]:
     return middle - box.length_m * 0.5 * (1.0 - scale), (box.width_m * scale, box.length_m * scale, box.height_m * scale)
 
 
+# v54: where the wheels of the coloured cars are, as shares of their length and height: the front and the rear axle ahead of the middle, how long
+# and how high a wheel is from its middle (jetson/web/app.js has the same)
+WHEELS = {"carnival": (0.3898, -0.2552, 0.0775, 0.250), "ev9": (0.3792, -0.2796, 0.0820, 0.270), "ioniq5": (0.3057, -0.3370, 0.0795, 0.260),
+          "sportage": (0.3042, -0.2835, 0.0800, 0.260), "staria": (0.4212, -0.2649, 0.0755, 0.250), "tucson": (0.3024, -0.2871, 0.0768, 0.246)}
+ROLL_KPH, ROLL_RPS = 110.0, 0.42          # a wheel turns that often in a second at that speed: more, and ten pictures a second show it going backwards
+STANDS_KPH = 1.5
+
+
+def rolls(kph: float) -> float:
+    """v54: how fast a wheel is shown to turn, 0 to 1. The real one is too fast for a screen from walking speed on. Each speed has its own, up to
+    ROLL_KPH; before, all above 5 km/h looked the same."""
+    return min(1.0, max(0.0, abs(kph) / ROLL_KPH)) ** 0.7
+
+
+def wheel_corners(points, wheels) -> np.ndarray:
+    """points: (n, 3 corners, 3) of a car of 1 x 1 x 1. For each triangle: 0 part of the body, 1 of a front wheel, 2 of a rear one"""
+    front, rear, long, high = wheels
+    out = np.zeros(len(points), np.uint8)
+    beside = (points[:, :, 0].min(1) > 0.28) | (points[:, :, 0].max(1) < -0.28)           # not the axle, which reaches from one side to the other
+    for number, hub in ((1, front), (2, rear)):
+        out[beside & (np.hypot((points[:, :, 1] - hub) / long, points[:, :, 2] / high - 1.0).max(1) < 1.05)] = number
+    return out
+
+
 class Other:
     """Somebody the Jetson has found (v32), with what is drawn of a cluster_scene.VehicleBox."""
     __slots__ = ("kind", "width_m", "length_m", "height_m", "forward_x", "forward_y", "primary", "cut_in", "body_color", "shade",
-                 "model_key", "label", "source")
+                 "model_key", "label", "source", "told_by", "absolute_speed_kph")
 
-    def __init__(self, kind: str, size, forward=(0.0, 1.0), box=None, shade: float = 1.0, number: int = 0) -> None:
+    def __init__(self, kind: str, size, forward=(0.0, 1.0), box=None, shade: float = 1.0, number: int = 0, speed: float | None = None) -> None:
         self.kind, self.shade = kind, shade
         self.width_m, self.length_m, self.height_m = size
         self.forward_x, self.forward_y = forward if box is None or not box.primary else (box.forward_x, box.forward_y)
         self.primary, self.cut_in = box is not None and box.primary, box is not None and box.cut_in
         self.body_color = (255, 255, 255) if box is None else box.body_color
         self.model_key, self.label, self.source = number, "", "picture"       # which of the coloured cars: always the same one
+        self.told_by = "picture" if box is None else getattr(box, "source", "")               # v54: who knows his place, and how fast he is
+        self.absolute_speed_kph = speed if box is None else getattr(box, "absolute_speed_kph", None)
 
 
 class Kinds:
@@ -1192,9 +1218,88 @@ class Looks:
         return out
 
 
-def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0, vans: Vans | None = None) -> list:
-    """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
-    keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""
+class Places:
+    """v54: where somebody is drawn. The radar and the picture take turns in telling of him and differ by metres, and the corner radars let those who
+    stand wander about. He goes on from where he was drawn, and while he and we stand he stays there."""
+    LOST_S, EASE_S = 0.6, 0.4
+    STILL_KPH, GOES_KPH = 2.0, 5.0            # he stands below the one, and goes above the other
+    JUMP_M = 1.5                              # the same one tells of him, but farther off than he can have gone
+
+    def __init__(self) -> None:
+        self.known: list[dict] = []
+        self.last: float | None = None
+        self.wheels: list[tuple[float, float]] = []        # of each of the last update: how far his wheels have turned, rad; his speed, km/h
+
+    def update(self, now: float, places: list, standing: bool, kph: float = 0.0) -> list:
+        """places: (his rear end ahead, to the right, by whom, his speed in km/h or None, whether he is the one before us) each; where he is drawn. kph: our speed"""
+        dt = 0.0 if self.last is None else min(max(now - self.last, 0.0), 0.3)
+        self.last = now
+        self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.LOST_S]
+        pairs = sorted((abs(x - one["x"]) + 2.0 * abs(y - one["y"]), i, k) for i, (x, y, *_) in enumerate(places) for k, one in enumerate(self.known)
+                       if abs(x - one["x"]) < 2.0 + 0.15 * max(x, 0.0) and abs(y - one["y"]) < 1.3)
+        met, taken = {}, set()
+        for _, i, k in pairs:
+            if i not in met and k not in taken:
+                met[i] = self.known[k]
+                taken.add(k)
+        out, self.wheels = [], []
+        for i, (x, y, by, speed, lead) in enumerate(places):
+            one = met.get(i)
+            if one is None:
+                one = dict(off=[0.0, 0.0], pace=None, still=False, kph=None, turned=0.0)
+                self.known.append(one)
+            else:
+                moved = x - one["raw"][0], y - one["raw"][1]
+                one["still"] = standing and not lead and speed is not None and abs(speed) < (self.GOES_KPH if one["still"] else self.STILL_KPH)
+                far = math.hypot(one["off"][0] - moved[0], one["off"][1] - moved[1]) > 2.0 + 0.15 * max(x, 0.0)
+                held = one["still"] and not far
+                usual = one["pace"] * dt if one["pace"] is not None else moved[0]
+                jump = abs(moved[0] - usual) > self.JUMP_M + 0.6 * abs(usual) or abs(moved[1]) > 0.5 * self.JUMP_M
+                if held:
+                    one["off"] = [off - m for off, m in zip(one["off"], moved)]
+                elif jump or by != one["by"]:
+                    one["off"] = [one["off"][0] - moved[0] + usual, one["off"][1] - moved[1]]
+                elif dt > 0.0:
+                    pace = moved[0] / dt
+                    one["pace"] = pace if one["pace"] is None else one["pace"] + (pace - one["pace"]) * min(1.0, dt / 0.3)
+                if not held:
+                    one["off"] = [off * math.exp(-dt / self.EASE_S) for off in one["off"]]
+            one.update(raw=(x, y), x=x + one["off"][0], y=y + one["off"][1], by=by, at=now)
+            out.append((one["x"], one["y"]))
+            if speed is None:                     # nobody tells: as he comes nearer or not, else as we do
+                speed = kph + 3.6 * (one["pace"] or 0.0)
+            one["kph"] = speed if one["kph"] is None else one["kph"] + (speed - one["kph"]) * min(1.0, dt / 0.3)
+            goes = 0.0 if one["still"] or abs(one["kph"]) < STANDS_KPH else abs(one["kph"])
+            one["turned"] = (one["turned"] + math.tau * ROLL_RPS * rolls(goes) * dt) % math.tau
+            self.wheels.append((one["turned"], goes))
+        return out
+
+
+class Roadside:
+    """v54: what the corner radars tell of beside the road is often a post or a wall, and was drawn as a car on the pavement, in turn with whoever
+    walked by there. What stands beyond the road's edge is a car only when the picture shows one, or lately did."""
+    STANDS_KPH, BEYOND_M, KEPT_S = 3.0, 0.3, 3.0
+
+    def __init__(self) -> None:
+        self.cars: list[tuple[float, float, float]] = []       # when, ahead, to the right
+
+    def update(self, now: float, vehicles: list, kinds: list, edges: tuple) -> list:
+        """kinds: what the picture shows of each now, or None; edges: the left and the right one, lines or None. Which of them are to be drawn"""
+        self.cars = [one for one in self.cars if 0.0 <= now - one[0] <= self.KEPT_S]
+        out = []
+        for (box, middle, right), kind in zip(vehicles, kinds):
+            speed = getattr(box, "absolute_speed_kph", None)
+            beyond = any(edge is not None and edge[0][0] <= middle <= edge[0][-1] and (right - float(np.interp(middle, *edge))) * sign > self.BEYOND_M
+                         for edge, sign in zip(edges, (-1.0, 1.0)))
+            if kind not in (None, "ped"):
+                self.cars.append((now, middle, right))
+            out.append(box.source != "cornerRadar" or box.primary or box.cut_in or speed is None or abs(speed) > self.STANDS_KPH or not beyond or
+                       any(abs(x - middle) < 3.0 + 0.1 * middle and abs(y - right) < 1.2 for _, x, y in self.cars))
+        return out
+
+
+def pair(vehicles: list, found: list) -> dict:
+    """{number in vehicles: number in found} of those who are in both"""
     near = []
     for i, (box, middle, right) in enumerate(vehicles):
         rear = middle - box.length_m * 0.5
@@ -1207,6 +1312,14 @@ def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None,
         if i not in pairs and k not in taken:
             pairs[i] = k
             taken.add(k)
+    return pairs
+
+
+def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0, vans: Vans | None = None) -> list:
+    """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
+    keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""
+    pairs = pair(vehicles, found)
+    taken = set(pairs.values())
     if vans is not None:
         rears = {k: vehicles[i][1] - vehicles[i][0].length_m * 0.5 for i, k in pairs.items()}
         found = [dict(one, kind=vans.kind(now, one, rears.get(k))) for k, one in enumerate(found)]
@@ -1235,7 +1348,8 @@ def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None,
                      for box, m, r in vehicles)
         if not double and NEAR_M < middle < 110.0 and abs(one["y"]) < 9.0:
             van = one["kind"] == "van"
-            out.append((Other("car" if van else one["kind"], size, forward, None, one["shade"], VAN if van else int(one.get("id", 0))), middle, one["y"]))
+            out.append((Other("car" if van else one["kind"], size, forward, None, one["shade"], VAN if van else int(one.get("id", 0)),
+                              math.hypot(one.get("speed", 0.0), one["across"]) * 3.6), middle, one["y"]))
     return out
 
 

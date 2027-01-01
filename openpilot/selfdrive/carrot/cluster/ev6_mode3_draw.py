@@ -119,6 +119,115 @@ def clay_model(file=CLAY_FILE, name=""):
     return rl.load_model_from_mesh(held[0])
 
 
+# v54: wheels that turn. Put into the shader of Carrot's cars; what belongs to a wheel is told by the alpha of its corners, which nothing else uses
+WHEEL_ALPHA = (255, 250, 245)
+TURNS = """
+uniform vec4 hubs;
+uniform vec4 spin;
+OUT vec4 fragWheel;
+vec2 turned(vec2 v) { return vec2(spin.x * v.x + spin.y * v.y, spin.x * v.y - spin.y * v.x); }
+"""
+TURN = """
+    vec3 corner = vertexPosition, way = vertexNormal;
+    fragWheel = vec4(0.0);
+    if (vertexColor.a < 0.99) {
+        float hub = vertexColor.a > 0.97 ? hubs.x : hubs.y;
+        vec2 size = max(hubs.zw, vec2(0.001));
+        vec2 at = turned(vec2(corner.y - hub, corner.z - size.y) / size);
+        fragWheel = vec4(at, 1.0, abs(vertexNormal.x));
+        corner.yz = at * size + vec2(hub, size.y);
+        way.yz = turned(way.yz * size) / size;
+    }
+"""
+TREAD = """
+    if (fragWheel.z > 0.5) {
+        float far_ = length(fragWheel.xy);
+        vec2 own = vec2(spin.x * fragWheel.x - spin.y * fragWheel.y, spin.x * fragWheel.y + spin.y * fragWheel.x);
+        float around = atan(own.y, own.x);
+        if (far_ > 0.86 && fragWheel.w < 0.7) {
+            src.rgb = vec3(0.05) + vec3(0.40, 0.41, 0.43) * smoothstep(0.1, 0.7, sin(around * 8.0)) * spin.z;
+        } else if (far_ < 0.72) {             // five bright spokes: the models' own are as dark as their tyres, and nobody would see them go round
+            float spoke = max(smoothstep(-0.1, 0.5, cos(around * 5.0)), 1.0 - smoothstep(0.16, 0.24, far_));
+            src.rgb = mix(vec3(0.04), vec3(0.78, 0.80, 0.84), mix(spoke, 0.5, spin.w));
+        } else src.rgb = vec3(0.05);
+    }
+"""
+
+
+def turning_sources(sources) -> tuple[str, str]:
+    """Carrot's shader for cars, with wheels that turn"""
+    vs, fs = sources
+    for old, new in (("void main() {", TURNS + "void main() {" + TURN), ("vec4(vertexPosition, 1.0)", "vec4(corner, 1.0)"),
+                     ("vec4(vertexNormal, 0.0)", "vec4(way, 0.0)"), ("fragColor = vertexColor;", "fragColor = vec4(vertexColor.rgb, 1.0);")):
+        if old not in vs:
+            raise ValueError(f"the cars' shader has changed: no {old}")
+        vs = vs.replace(old, new)
+    start, first = "void main() {", "vec4 src = fragColor;"
+    if start not in fs or first not in fs:
+        raise ValueError("the cars' shader has changed")
+    fs = fs.replace("mediump", "highp")                  # what both parts of it know must be as exact in both
+    return vs, fs.replace(start, "uniform vec4 spin;\nIN vec4 fragWheel;\n" + start).replace(first, first + TREAD)
+
+
+class Turning:
+    """v54: the coloured cars' wheels. Without them, when something has changed, the cars are as before."""
+    def __init__(self, renderer) -> None:
+        import cluster_renderer as cr
+
+        self.where: dict[int, tuple] = {}              # number of the model: (shader, where its spin is)
+        names = getattr(renderer, "_other_vehicle_names", [])
+        if len(names) != len(renderer._other_vehicle_models):
+            return
+        for index, (name, model) in enumerate(zip(names, renderer._other_vehicle_models)):
+            wheels = M.WHEELS.get(name)
+            if wheels is None or renderer._other_vehicle_paint[index] is None:
+                continue
+            try:
+                self.add(cr, renderer, index, model, wheels)
+            except Exception as exc:
+                if os.environ.get("EV6_MODE3_STRICT"):
+                    raise
+                print(f"EV6 mode 3: the wheels of {name} do not turn: {exc!r}", flush=True)
+
+    def add(self, cr, renderer, index: int, model, wheels) -> None:
+        mesh = model.meshes[0]
+        count = int(mesh.vertexCount)
+        if mesh.indices != rl.ffi.NULL or count % 3:
+            raise ValueError("another kind of model")
+        points = np.frombuffer(rl.ffi.buffer(mesh.vertices, count * 12), np.float32).reshape(-1, 3, 3)
+        part = M.wheel_corners(points, wheels)
+        if not (part == 1).any() or not (part == 2).any():
+            raise ValueError("no wheels where they should be")
+        sources = turning_sources(cr.vehicle_shader_sources(int(rl.rl_get_version())))
+        shader = rl.load_shader_from_memory(*sources)
+        places = [rl.get_shader_location(shader, name) for name in ("hubs", "spin", "paintKey", "paintOverride", "lightDir")]
+        if not rl.is_shader_valid(shader) or min(places) < 0:
+            raise ValueError("no shader")
+        vec4 = rl.ShaderUniformDataType.SHADER_UNIFORM_VEC4
+        rl.set_shader_value(shader, places[0], rl.ffi.new("float[]", list(wheels)), vec4)
+        rl.set_shader_value(shader, places[1], rl.ffi.new("float[]", [1.0, 0.0, 0.0, 0.0]), vec4)
+        rl.set_shader_value(shader, places[2], rl.ffi.new("float[]", [c / 255.0 for c in cr.OTHER_VEHICLE_PAINT_RGB] + [1.0]), vec4)
+        rl.set_shader_value(shader, places[4], rl.ffi.new("float[]", list(cr.VEHICLE_LIGHT_DIR)), rl.ShaderUniformDataType.SHADER_UNIFORM_VEC3)
+        colors = np.frombuffer(rl.ffi.buffer(mesh.colors, count * 4), np.uint8).reshape(-1, 4)
+        colors[:, 3] = np.array(WHEEL_ALPHA, np.uint8)[np.repeat(part, 3)]
+        rl.update_mesh_buffer(mesh, 3, mesh.colors, count * 4, 0)
+        for number in range(int(model.materialCount)):
+            model.materials[number].shader = shader
+        renderer._vehicle_shaders.append((shader, rl.get_shader_location(shader, "viewPos")))
+        renderer._other_vehicle_paint[index] = (shader, places[3])
+        self.where[index] = shader, places[1]
+
+    def tell(self, index: int, turned: float, kph: float, middle: float) -> None:
+        if index not in self.where:
+            return
+        shader, where = self.where[index]
+        near = float(np.interp(middle, [25.0, 45.0], [1.0, 0.0]))                                # far away it would only flicker
+        tread = near * min(1.0, kph / 8.0)
+        blur = 1.0 - near * (1.0 - float(np.interp(kph, [40.0, 110.0], [0.0, 0.5])))             # the faster, the more the spokes become a disc
+        rl.set_shader_value(shader, where, rl.ffi.new("float[]", [math.cos(turned), math.sin(turned), tread, blur]),
+                            rl.ShaderUniformDataType.SHADER_UNIFORM_VEC4)
+
+
 class Screen:
     def __init__(self, renderer) -> None:
         self.r = renderer
@@ -138,6 +247,8 @@ class Screen:
         self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
         self.kinds = M.Kinds()                        # v37
         self.looks = M.Looks()                        # v48
+        self.places, self.roadside = M.Places(), M.Roadside()                 # v54
+        self.turning, self.rolling = None, {}          # v54: id of a box: how far his wheels have turned, his speed
         self.vans, self.van = M.Vans(), None          # v53
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
@@ -422,8 +533,16 @@ class Screen:
         if found or self.kinds.known:
             if self.others is None:
                 self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
+            if found is not None:                       # v54
+                kinds = {i: found[k]["kind"] for i, k in M.pair(out, found).items()}
+                drawn = self.roadside.update(time.monotonic(), out, [kinds.get(i) for i in range(len(out))], M.road_lines(state)[1:])
+                out = [one for one, there in zip(out, drawn) if there]
             out = M.joined(out, found or [], SIZES, self.kinds, time.monotonic(), self.vans)
-        out = self.same_looks(out)
+        places = self.places.update(time.monotonic(), [
+            (middle - box.length_m * 0.5, right, getattr(box, "told_by", box.source), box.absolute_speed_kph, box.primary) for box, middle, right in out],
+            abs(state.speed_kph or 0.0) < 1.0, abs(state.speed_kph or 0.0))          # v54
+        out = self.same_looks([(box, rear + box.length_m * 0.5, right) for (box, _, _), (rear, right) in zip(out, places)])
+        self.rolling = {id(box): wheel for (box, _, _), wheel in zip(out, self.places.wheels)}
         return sorted(out, key=lambda item: -item[1])
 
     def same_looks(self, vehicles: list) -> list:
@@ -510,8 +629,10 @@ class Screen:
                     rl.draw_model_ex(self.clay, rl.Vector3(right, place, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
                                      rl.Vector3(*size), color([c * shade for c in paint[:3]]))
             elif r._other_vehicle_models:
+                self.turning = self.turning or Turning(r)
                 for box, middle, right in vehicles:
                     index = r._other_model_index(box)
+                    self.turning.tell(index, *self.rolling.get(id(box), (0.0, 0.0)), middle)
                     warning = cr.VEHICLE_CUTIN_TINT if box.cut_in else None
                     if tuple(box.body_color[:3]) in (tuple(cr.RED), tuple(cr.AMBER)):
                         warning = tuple(box.body_color[:3])        # comes towards us or crosses
