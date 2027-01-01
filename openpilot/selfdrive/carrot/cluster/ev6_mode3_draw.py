@@ -23,9 +23,11 @@ import pyray as rl
 
 import ev6_mode3 as M
 import ev6_mode3_map as MAP
+import ev6_mode3_reverse as BACK
 
 SCALE = 2
 RETRY_S = 10.0
+LOST_S, LOST_LONG_S = 20.0, 120.0     # v59: nothing comes from the comma
 FONT_DIR = Path(__file__).resolve().parents[2] / "assets/fonts"
 FONT_FILES = {"bold": "Pretendard-SemiBold.ttf", "regular": "Pretendard-Medium.ttf"}
 LATIN = frozenset(range(32, 127)) | frozenset(map(ord, "°·…"))
@@ -278,6 +280,7 @@ class Screen:
         self.road = None                              # v44: the road as its paint shows it
         self.slowly = M.Slowly()                      # v43
         self.calm = M.Light()                         # v51
+        self.back = BACK.Anim()                       # v59: in R
         self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.fine = self.fine_car()
@@ -463,44 +466,128 @@ class Screen:
         metric = bool(self.r.is_metric)
         low = calm_alert(state) is not None or getattr(getattr(state.navi_live, "route", None), "remaining_distance_m", 0) > 0
         eye, vehicles = self.look(state, now, low)      # may build meshes: before the target is bound
+        back = self.back                                # v59: in R from above; on the way there and back a little of both
+        back.update(self.r._ev6_reverse_screen_active(state), BACK.told(), state.steering_angle_deg, now)
+        if back.k > 0.0:
+            eye = BACK.Above(*eye.stands, back.e)
         fine = self.fine if cr.ego_model_name(state.car_fingerprint) == "ev6" else None
         if fine is not None:
-            fine.draw(eye, signal_lights, M.stop_lights(state), M.ego_kph(state))
+            fine.draw(eye, signal_lights, M.stop_lights(state), M.ego_kph(state) * back.leaves)
         rl.begin_texture_mode(self.target)
         try:
             rl.clear_background(color(M.BG))
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
-                grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, self.path_end(vehicles), self.marks, self.junctions, self.road)
-                for box, middle, right in vehicles:
-                    place, (width, length, _) = M.drawn(box, middle)
-                    grids.append(self.shadow(eye, right, place, width, length))
+                grids = []
+                if back.leaves > 0.0:
+                    grids = M.road_grids(eye, state, self.anim.paints, self.anim.odometer_m, self.path_end(vehicles), self.marks, self.junctions, self.road)
+                    for box, middle, right in vehicles:
+                        place, (width, length, _) = M.drawn(box, middle)
+                        grids.append(self.shadow(eye, right, place, width, length))
+                if back.k > 0.0:
+                    grids = self.ground_back(eye, state, grids)
                 self.ground.draw(grids)
             finally:
                 rl.rl_pop_matrix()
-            self.cars(eye, state, vehicles, ours=fine is None)
+            if back.leaves > 0.05 or fine is None:
+                self.cars(eye, state, vehicles if back.leaves > 0.05 else [], ours=fine is None, there=back.leaves)
             rl.rl_push_matrix()
             rl.rl_scalef(SCALE, SCALE, 1.0)
             try:
                 if fine is not None:
                     fine.show()
-                self.road_map(now)
-                second_row("show", self)                # v58: below the lights at the sides
-                self.washes(now)
-                self.speed(state, metric)
-                self.sign(state, metric)
-                self.signal(state)
+                if back.leaves > 0.0:
+                    self.road_map(now)
+                    second_row("show", self)            # v58: below the lights at the sides
+                    self.washes(now)
+                    self.speed(state, metric)
+                    self.sign(state, metric)
+                    self.signal(state)
+                    self.turn(metric)
+                if back.leaves > 0.5:
+                    self.lanes()
+                if back.k > 0.0:
+                    self.aside(state, metric, eye)
                 self.status(state, extras)
-                self.turn(metric)
-                self.lanes()
                 self.arrows(signal_lights)
-                if not self.alert(state):
+                if not self.alert(state) and not self.lost() and back.leaves > 0.5:
                     self.arrival(state, metric)
             finally:
                 rl.rl_pop_matrix()
         finally:
             rl.end_texture_mode()
+
+    # --- in R (v59) ---------------------------------------------------------------------------------------------------------------------
+    def ground_back(self, eye, state, grids: list) -> list:
+        """The road from above: what belongs to driving fades, below what parking needs"""
+        back = self.back
+        grids = [(points, np.concatenate([colors[..., :3], colors[..., 3:] * back.leaves], axis=-1)) for points, colors in grids]
+        under = BACK.glow(eye, 0.0, M.REAR_M + 1.2, 7.5, 5.6, BACK.FLOOR, 0.85 * back.e, 1.3)
+        points, colors = self.shadow(eye, 0.0, (M.REAR_M + M.NOSE_M) * 0.5, 1.9 * M.CAR_SCALE, 4.68 * M.CAR_SCALE)
+        colors[..., 3] *= back.e
+        found = BACK.ground(eye, back, bool(state.left_blindspot), bool(state.right_blindspot))
+        return [grid for grid in (under, *grids, *found, (points, colors)) if len(grid[0]) >= 2]
+
+    def aside(self, state, metric: bool, eye) -> None:
+        """Left and right of it: what was there goes, the gear and the steering wheel come"""
+        back, ko = self.back, self.r.language == "ko"
+        gone, a = 1.0 - back.leaves, back.comes
+        if back.leaves > 0.0:                            # both sides have nothing but the background below them
+            solid, clear = color(M.BG, gone), color(M.BG, 0.0)
+            rl.draw_rectangle_rec(rl.Rectangle(0, 0, 640, M.H), solid)
+            rl.draw_rectangle_gradient_h(640, 0, 40, int(M.H), solid, clear)
+            rl.draw_rectangle_gradient_h(1310, 0, 50, int(M.H), clear, solid)
+            rl.draw_rectangle_rec(rl.Rectangle(1360, 0, M.W - 1360, M.H), solid)
+        self.text(str(M.shown_speed(M.ego_kph(state), metric)), M.LEFT_CX, M.SPEED_CY, 166.0, M.WHITE, gone, weight="regular", align=0.5)
+        if a <= 0.0:
+            return
+        gear = str(getattr(state, "gear_text", "") or "").strip().upper()
+        for i, letter in enumerate("PRND"):
+            cx, on = M.LEFT_CX + (i - 1.5) * BACK.GEARS_PX, letter == gear
+            if on:
+                self.box(cx - 29.0, BACK.GEARS_CY - 27.0, 58.0, 54.0, 16.0, M.WHITE, a)
+            self.text(letter, cx, BACK.GEARS_CY, 36.0, M.INK if on else M.MUTED, a, align=0.5)
+        (cx, cy, r), steer = BACK.WHEEL, back.steer
+        rim = tuple(b + (w - b) * a for b, w in zip(M.BG, M.WHITE))       # its parts lie over each other
+        self.ring(cx, cy, r, 13.0, rim)
+        for spoke in (0.0, 180.0, 90.0):
+            turn = math.radians(spoke - steer)           # the car's angle grows to the left
+            rl.draw_line_ex(vec(cx + 14.0 * math.cos(turn), cy + 14.0 * math.sin(turn)),
+                            vec(cx + (r - 10.0) * math.cos(turn), cy + (r - 10.0) * math.sin(turn)), 15.0, color(rim))
+        self.disc(cx, cy, 21.0, rim)
+        if abs(steer) < 5.0:
+            self.text("핸들 가운데" if ko else "Wheel straight", cx, 352.0, 34.0, M.WHITE, a, align=0.5)
+        else:
+            side = ("왼쪽" if steer > 0 else "오른쪽") if ko else ("Left" if steer > 0 else "Right")
+            value = f"{abs(steer):.0f}°"
+            x = cx - (self.width(side, 30.0, "regular") + 10.0 + self.width(value, 44.0)) * 0.5
+            x += self.text(side, x, 353.0, 30.0, M.MUTED, a, weight="regular") + 10.0
+            self.text(value, x, 350.0, 44.0, M.WHITE, a)
+        if back.marks > 0.0:
+            way = BACK.way_back(steer)
+            off = BACK.HALF_M * M.CAR_SCALE + 0.42
+            for far, _ in BACK.MARKS:
+                right, ahead, heading = BACK.on_way(way, far)
+                x, y = eye.project(right + math.cos(heading) * off, ahead - math.sin(heading) * off)
+                self.text(f"{far:.0f}m", float(x), float(y), 24.0, M.MUTED, back.marks, align=0.5)
+
+    def lost(self) -> bool:
+        """v59, on a Jetson: nothing comes from the comma. Without a word the screen looks as if it had stopped."""
+        import cluster_renderer as cr
+        seconds = getattr(cr, "EV6_LOST", None)
+        seconds = seconds() if seconds is not None else None
+        if seconds is None or seconds < LOST_S:
+            return False
+        ko = self.r.language == "ko"
+        title = "콤마를 기다리고 있습니다" if ko else "Waiting for the comma"
+        long = seconds >= LOST_LONG_S
+        rl.draw_rectangle_gradient_v(int(M.CENTER_X) - 400, 372, 800, 108, color(M.BG, 0.35), color(M.BG, 0.95))
+        self.text(title, M.CENTER_X, 416.0 if long else 432.0, 42.0, align=0.5)
+        if long:
+            self.text("계속 이러면 주차한 뒤 젯슨 전원을 껐다 켜 주세요" if ko else "If this stays, park and switch the Jetson off and on again",
+                      M.CENTER_X, 454.0, 26.0, (196, 202, 210), weight="regular", align=0.5)
+        return True
 
     def show(self) -> None:
         """The finished screen onto the frame, colours as they are and the frame opaque."""
@@ -614,7 +701,7 @@ class Screen:
         alpha = 0.75 * np.outer([0.0, 1.0, 1.0, 0.0], [0.0, 1.0, 1.0, 0.0]) * M.far_fade(middle) * M.side_fade(points[..., 0])
         return points, M.rgba((0, 0, 0), alpha)
 
-    def cars(self, view: M.Eye, state, vehicles, ours: bool = True) -> None:
+    def cars(self, view: M.Eye, state, vehicles, ours: bool = True, there: float = 1.0) -> None:
         import cluster_renderer as cr
         from cluster_scene import EV6_EGO_HEIGHT_M, EV6_EGO_LENGTH_M, EV6_EGO_WIDTH_M
 
@@ -634,13 +721,13 @@ class Screen:
                                                           (view.row - M.H) / f * near, view.row / f * near, near, 300.0))
             rl.rl_disable_backface_culling()
             up = rl.Vector3(0.0, 0.0, 1.0)
-            for ahead, right, low, high, radius, rgb in M.post_parts(self.marks):
+            for ahead, right, low, high, radius, rgb in M.post_parts(self.marks) if there > 0.5 else ():
                 rl.draw_cylinder_ex(rl.Vector3(right, ahead, low), rl.Vector3(right, ahead, high), radius, radius, 10, color(rgb))
             others = [v for v in vehicles if (self.others or {}).get(getattr(v[0], "kind", "car")) is not None]
             for box, middle, right in others:
                 plain, lead = (COOL, COOL_LEAD) if self.clay is None else (CLAY, CLAY_LEAD)
                 paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else lead if box.primary else plain
-                shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade
+                shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade * there
                 place, size = M.drawn(box, middle)
                 yaw = math.degrees(math.atan2(-box.forward_x, box.forward_y))
                 rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, place, 0.0), up, yaw,
@@ -656,7 +743,7 @@ class Screen:
                         paint = cr.VEHICLE_CUTIN_TINT
                     elif tuple(box.body_color[:3]) in (tuple(cr.RED), tuple(cr.AMBER)):
                         paint = box.body_color[:3]                 # comes towards us or crosses
-                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0)
+                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0) * there
                     place, size = M.drawn(box, middle)
                     rl.draw_model_ex(self.clay, rl.Vector3(right, place, 0.0), up, math.degrees(math.atan2(-box.forward_x, box.forward_y)),
                                      rl.Vector3(*size), color([c * shade for c in paint[:3]]))
@@ -670,7 +757,7 @@ class Screen:
                         warning = tuple(box.body_color[:3])        # comes towards us or crosses
                     painted = r._set_other_paint(index, warning) or warning is None
                     yaw = math.degrees(math.atan2(-box.forward_x, box.forward_y))
-                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0)  # into the dark far away; a car seen through looks broken
+                    shade = (0.45 + 0.55 * float(M.far_fade(middle))) * getattr(box, "shade", 1.0) * there  # into the dark far away; a car seen through looks broken
                     tint = [c * shade for c in (M.WHITE if painted else warning)]
                     place, size = M.drawn(box, middle)
                     rl.draw_model_ex(r._other_vehicle_models[index], rl.Vector3(right, place, 0.0), up, yaw,
@@ -1182,8 +1269,13 @@ def calm_alert(state):
 
 def wanted(renderer, state) -> bool:
     from cluster_config import CLUSTER_SCREEN_MODE_EV6_MODE3
-    return (getattr(renderer, "screen_mode", 0) == CLUSTER_SCREEN_MODE_EV6_MODE3 and not renderer._ev6_park_screen_active(state)
-            and not renderer._ev6_reverse_screen_active(state))
+    return getattr(renderer, "screen_mode", 0) == CLUSTER_SCREEN_MODE_EV6_MODE3 and not renderer._ev6_park_screen_active(state)
+
+
+def cabin_there(renderer, state) -> bool:
+    """v59: the camera of the second row is not shown in R; it goes with the rest of the driving screen."""
+    screen = getattr(renderer, "_ev6_mode3", None)
+    return wanted(renderer, state) and (screen.back.leaves > 0.0 if screen is not None else not renderer._ev6_reverse_screen_active(state))
 
 
 def parked_here(renderer, state) -> bool:
@@ -1211,7 +1303,7 @@ def prepare(renderer, state) -> bool:
     import cluster_renderer as cr
 
     trip(renderer, state)
-    second_row("look", renderer, state, parked_here(renderer, state), wanted(renderer, state))
+    second_row("look", renderer, state, parked_here(renderer, state), cabin_there(renderer, state))
     ready = compose(renderer, state)
     if getattr(cr, "EV6_WEB", None) is not None:          # v41, only on a Jetson: the page in a browser
         import ev6_web
@@ -1292,6 +1384,7 @@ def compose(renderer, state) -> bool:
         if screen is None:
             screen = renderer._ev6_mode3 = Screen(renderer)
         if parked:
+            screen.back = BACK.Anim()
             screen.compose_parked(state, extras_here(renderer), now)
             renderer._ev6_park_ready = True
         else:

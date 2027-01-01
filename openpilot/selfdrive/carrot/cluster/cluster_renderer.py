@@ -1936,7 +1936,7 @@ class ClusterUiRenderer:
         """Draw one frame into the currently active raylib render target."""
         if self._ev6_park_screen_active(state):  # EV6 HUD patch v13: parked screen replaces the road view in P
             self._ev6_draw_park_screen(state)
-        elif self._ev6_reverse_screen_active(state):
+        elif self._ev6_reverse_screen_active(state) and not getattr(self, "_ev6_mode3_ready", False):  # v59: mode 3 has its own
             self._ev6_draw_reverse_screen(state)
         elif ev6_mode3_draw.draw(self, state):  # EV6 HUD sync v27
             return

@@ -434,6 +434,7 @@ class Eye:
     distance; pitch, yaw: how far down and to the right it looks, radians."""
 
     def __init__(self, ln: float, pitch: float, yaw: float, bumper: float) -> None:
+        self.stands = ln, pitch, yaw, bumper              # v59
         # From behind its axis always points as far down, whatever it looks at; the further down that is the more it turns to it
         off = pitch - TILT
         away = FOCAL / BUMPER_SCALE * math.exp(ln) / math.cos(off)

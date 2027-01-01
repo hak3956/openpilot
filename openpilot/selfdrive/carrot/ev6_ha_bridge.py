@@ -53,6 +53,8 @@ TIME_MIN, TIME_MAX = 1740096000.0, 2051222400.0  # 2025-02-21 .. 2035-01-01, sam
 PATH_SPACING_M = 50.0
 PATH_MAX_POINTS = 200  # keeps the trip attributes well under Home Assistant's 16 KB recorder limit
 
+WARNING_CAN_ADDR, WARNING_CAN_BUS, WARNING_BYTES, WARNING_FROM = 0x165, 0, 24, 5       # v59
+WARNING_MAX_AGE_S = 0.5
 SOC_CAN_ADDR = 762  # 0x2FA, bus 0, byte 15 = SoC x 2 (0.5 % steps); see Ev6Battery in cluster_renderer.py
 SOC_CAN_BUS = 0
 SOC_BYTE = 15
@@ -76,6 +78,17 @@ def soc_from_can(frames) -> float | None:
       soc = frame.dat[SOC_BYTE] * 0.5
       if 0.0 <= soc <= 100.0:
         return soc
+  return None
+
+
+def warning_from_can(frames) -> tuple | None:
+  """v59: the parking distance warning: the steps, 0 nothing .. 3 nearest or None, of the front left, middle, right and the rear left, middle,
+  right. None: not in these frames. Found in recordings: 1 from about 120 cm on (only in the middle), 2 from 60, 3 from 30."""
+  for frame in frames:
+    if frame.address == WARNING_CAN_ADDR and frame.src == WARNING_CAN_BUS and len(frame.dat) == WARNING_BYTES:
+      bits = int.from_bytes(frame.dat[WARNING_FROM:WARNING_FROM + 3], "little")
+      steps = (bits >> shift & 7 for shift in (0, 3, 8, 11, 16, 19))
+      return tuple(step if step <= 3 else None for step in steps)
   return None
 
 
@@ -459,6 +472,59 @@ class SocReader:
         print(f"ev6_ha_bridge: CAN read failed: {exc}", flush=True)
         sock = None
       time.sleep(SOC_REFRESH_S if soc is not None else 5.0)
+
+
+class CarReader(SocReader):
+  """v59, for the Jetson's HUD: the state of charge and, while the car goes back, the warning around it. One reader of 'can' for both."""
+
+  def __init__(self):
+    self._back = threading.Event()
+    self._steps: tuple | None = None
+    self._steps_time = -math.inf
+    super().__init__()
+
+  def going_back(self, on: bool) -> None:
+    if on != self._back.is_set():
+      self._back.set() if on else self._back.clear()
+
+  def warning(self) -> tuple | None:
+    """As warning_from_can(). None: not in R, or the car does not tell."""
+    with self._lock:
+      steps, age = self._steps, time.monotonic() - self._steps_time
+    return steps if self._back.is_set() and age < WARNING_MAX_AGE_S else None
+
+  def _run(self) -> None:
+    import openpilot.cereal.messaging as messaging
+
+    sock, due = None, time.monotonic()
+    while True:
+      try:
+        if sock is None:
+          sock = messaging.sub_sock("can", conflate=True, timeout=200)
+        now = time.monotonic()
+        if not self._back.is_set() and now < due:
+          self._back.wait(min(5.0, due - now))
+          continue
+        msg = messaging.recv_one(sock)
+        now = time.monotonic()
+        if now >= due:
+          soc = soc_from_can(msg.can) if msg is not None else None
+          if soc is not None:
+            with self._lock:
+              self._soc, self._soc_time = soc, now
+            due = now + SOC_REFRESH_S
+          elif now >= due + 3.0:
+            due = now + 5.0
+        if self._back.is_set() and msg is not None:
+          told = warning_from_can(msg.can)
+          if told is not None:
+            with self._lock:
+              self._steps, self._steps_time = told, now
+            time.sleep(0.04)              # 50 a second come, the HUD draws 10
+      except Exception as exc:
+        print(f"ev6_ha_bridge: CAN read failed: {exc}", flush=True)
+        sock = None
+        time.sleep(5.0)
 
 
 def last_gps_position() -> tuple[float, float] | None:

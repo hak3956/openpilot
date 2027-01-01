@@ -156,9 +156,9 @@ def cabin_text(state: dict) -> str:
 
 # --- sent along with the display snapshot -------------------------------------------------------------------------------------
 class Sender:
-  def __init__(self, messaging, position, soc) -> None:
-    self.sm = messaging.SubMaster(["carrotMan", "gpsLocation", "gpsLocationExternal"])
-    self.position, self.soc = position, soc
+  def __init__(self, messaging, position, car) -> None:
+    self.sm = messaging.SubMaster(["carrotMan", "gpsLocation", "gpsLocationExternal", "carState"])
+    self.position, self.car = position, car
     self.look_at, self.flags = -math.inf, {}
 
   def value(self, now: float) -> dict:
@@ -168,13 +168,15 @@ class Sender:
                     "web": web_access(), "cabin": cabin_wanted()}
     self.sm.update(0)
     p = self.position(self.sm)
+    self.car.going_back(str(self.sm["carState"].gearShifter) == "reverse")        # v59
+    around = self.car.warning()
     at = time.localtime()                 # v36: the Jetson has neither a clock nor the time zone; seconds of the day
     clock = at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec if at.tm_year >= 2025 else None
     place = None if p is None else [round(p.latitude, 6), round(p.longitude, 6), round(p.bearing, 1), round(p.speed, 2), p.time, p.fix_time]
-    return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
+    return {"battery": self.car.get()[0] if self.flags["battery"] else None, "position": place,
             "clock": clock, "date": time.strftime("%Y-%m-%d", at) if clock is not None else None, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
             "road": self.flags.get("road", True),
-            "web": self.flags.get("web"), "cabin": self.flags.get("cabin")}
+            "web": self.flags.get("web"), "cabin": self.flags.get("cabin"), "front": around and list(around[:3]), "rear": around and list(around[3:])}
 
 
 _sender: Sender | None = None
@@ -194,9 +196,9 @@ def extras() -> dict:
       return {}
     if _sender is None:
       from openpilot.cereal import messaging
-      from openpilot.selfdrive.carrot.ev6_ha_bridge import SocReader
+      from openpilot.selfdrive.carrot.ev6_ha_bridge import CarReader
       from openpilot.selfdrive.navigation.helpers import navigation_position
-      _sender = Sender(messaging, navigation_position, SocReader())
+      _sender = Sender(messaging, navigation_position, CarReader())
     return {"ev6": _sender.value(now)}
   except Exception as exc:
     print(f"ev6_jetson: nothing sent for a while: {exc!r}", file=sys.stderr, flush=True)
@@ -306,15 +308,36 @@ def make_key() -> str:
   return KEY.with_suffix(".pub").read_text().strip()
 
 
+def link_trouble(link: dict) -> str | None:
+  """v59: why Carrot's own link to the Jetson does not say where that is. None: no reason is known."""
+  error, state = str(link.get("error") or ""), link.get("state")
+  if "mismatch" in error.lower():
+    return ("콤마와 젯슨의 당근 버전이 서로 다릅니다. 주차한 상태에서 젯슨 전원을 껐다 켜세요 (콤마만 재부팅해서는 바뀌지 않습니다).\n"
+            "젯슨이 켜지면서 새 버전을 인터넷에서 받습니다. 몇 분 걸리고, 그동안 콤마와 젯슨이 Wi-Fi 에 연결되어 있어야 합니다.")
+  if state == "updating":
+    return "젯슨이 당근 새 버전을 받고 있습니다. 전원을 끄지 말고 몇 분 뒤에 다시 확인하세요."
+  if state in ("connecting", "loading", "retrying"):
+    return ("젯슨과 연결하는 중입니다. 1~2분 뒤에 다시 확인하세요. 계속 이러면 주차한 상태에서 젯슨 전원을 껐다 켜세요." +
+            (f"\n이유: {error[:200]}" if error else ""))
+  return None
+
+
 def find_address(given: str | None) -> str:
   if given:
     try:
       return str(ipaddress.ip_address(given))
     except ValueError:
       raise Problem(f"주소가 올바르지 않습니다: {given}") from None
-  from openpilot.common.jetlink_status import diagnostics
+  from openpilot.common.jetlink_status import LINK_STATUS, diagnostics
   found = diagnostics() or {}
   if found.get("label") != "jetSON" or not found.get("addresses"):
+    try:
+      link = json.loads(Path(LINK_STATUS).read_text())
+    except (OSError, ValueError):
+      link = None
+    why = link_trouble(link if isinstance(link, dict) else {})
+    if why:
+      raise Problem(why)
     raise Problem("젯슨의 Wi-Fi 주소를 모릅니다. 젯슨이 콤마에 연결되어 있고 콤마와 같은 Wi-Fi 에 있는지 확인하거나, 주소를 직접 적어 주세요.")
   return found["addresses"][0]
 
