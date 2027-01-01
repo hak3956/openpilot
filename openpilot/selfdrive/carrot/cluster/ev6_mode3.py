@@ -16,6 +16,7 @@ What only the comma knows (battery %, weather) comes in as Extras: without it th
 """
 from __future__ import annotations
 
+import dataclasses
 import math
 import time
 from dataclasses import dataclass, field
@@ -539,6 +540,7 @@ def far_fade(ahead) -> np.ndarray:
 WHITE_PAINT, YELLOW_PAINT, BLUE_PAINT = (232, 226, 216), (238, 172, 40), (70, 140, 255)
 PAINTS = {1: WHITE_PAINT, 2: YELLOW_PAINT, 3: BLUE_PAINT}
 PAINT_KEPT_S, PAINT_FADE_S = 2.0, 0.35
+VOTES_S, TURNS_S, MOVED_M = 8.0, 1.5, 1.5    # v53: what was told counts so long; what is told for so long may win; lines that jump so far are others
 
 
 class Paint(tuple):
@@ -557,24 +559,67 @@ def lane_color(plain, code: int):
 
 
 class Paints:
-    """The colours of the two lines beside us and whether they are double, without flicker."""
+    """The colours of the two lines beside us and whether they are double, without flicker. v53: the car's camera takes a white line for a yellow
+    one and back, every few seconds in rain or in a tunnel, even while it stands. So what it says is counted: another colour or kind has to be
+    told longer than the one that is shown, of what was told in the last seconds, and hardly anything counts twice while the car stands."""
 
     def __init__(self) -> None:
         self.colors = [np.array(WHITE_PAINT, float) for _ in range(2)]
         self.codes, self.unknown = [10, 10], [math.inf, math.inf]
+        self.votes: list[tuple[dict, dict]] = [({}, {}), ({}, {})]     # for each side: {colour: s}, {kind: s}
+        self.since: list[list] = [[None, 0.0, None, 0.0], [None, 0.0, None, 0.0]]
+        self.places: list[float | None] = [None, None]
+        self.seen: dict[int, int] = {}            # {side: colour} that the Jetson has just measured in the comma's picture for certain: it was right
+                                                  # in the tunnel where the car's camera took two white lines for yellow ones
 
     def update(self, state, dt: float) -> None:
-        for mark in state.lanes:
-            if not abs(abs(mark.offset - state.ego_lane_offset) - 0.5) < 0.3 or mark.width != 7:
-                continue
-            i = int(mark.offset > state.ego_lane_offset)
+        ours = [(int(mark.offset > state.ego_lane_offset), mark) for mark in state.lanes
+                if abs(abs(mark.offset - state.ego_lane_offset) - 0.5) < 0.3 and mark.width == 7]
+        self.other_lane(state)
+        standing = abs(getattr(state, "speed_kph", 0.0) or 0.0) < 1.0
+        for i, mark in ours:
             code = getattr(mark.color, "code", 0)
             self.unknown[i] = 0.0 if code else self.unknown[i] + dt
-            if code or self.unknown[i] > PAINT_KEPT_S:
-                self.codes[i] = code or 10
+            if code:
+                fresh = not self.votes[i][0]
+                color = self.vote(i, 0, self.seen.get(i, code // 10), self.codes[i] // 10, dt, standing, fresh)
+                kind = self.vote(i, 1, code % 10, self.codes[i] % 10, dt, standing, fresh)
+                self.codes[i] = color * 10 + kind
+            elif self.unknown[i] > PAINT_KEPT_S:
+                self.codes[i], self.votes[i] = 10, ({}, {})
         for i, code in enumerate(self.codes):
             self.colors[i] += (np.array(PAINTS[code // 10], float) - self.colors[i]) * (1.0 - math.exp(-3.0 * dt / PAINT_FADE_S) if dt else 1.0)
 
+    def vote(self, side: int, which: int, told: int, shown: int, dt: float, standing: bool, fresh: bool) -> int:
+        votes, since = self.votes[side][which], self.since[side]
+        if fresh:
+            votes[told] = 0.5
+            return told
+        since[2 * which + 1] = since[2 * which + 1] + dt if since[2 * which] == told else 0.0
+        since[2 * which] = told
+        if not standing:                                         # it looks at the same few metres again and again
+            for key in votes:
+                votes[key] *= math.exp(-dt / VOTES_S)
+        votes[told] = votes.get(told, 0.0) + dt * (0.1 if standing else 1.0)
+        return told if votes[told] > votes.get(shown, 0.0) and since[2 * which + 1] >= TURNS_S else shown
+
+    def other_lane(self, state) -> None:
+        """We change lanes: the line that we cross is now the one on the other side, and of the new one nothing is known."""
+        places: list[float | None] = [None, None]
+        for line, mark in road_lines(state)[0]:
+            if mark.width == 7:
+                places[int(mark.offset > state.ego_lane_offset)] = float(np.interp(8.0, *line))
+        if None in places or None in self.places:
+            self.places = places if None not in places else self.places
+            return
+        moved = (places[0] - self.places[0] + places[1] - self.places[1]) * 0.5
+        self.places = places
+        if abs(moved) < MOVED_M:
+            return
+        new, old = (0, 1) if moved < 0.0 else (1, 0)             # to the left: our new left line was not ours
+        self.codes[old], self.votes[old], self.since[old] = self.codes[new], self.votes[new], self.since[new]
+        self.colors[old] = self.colors[new].copy()
+        self.votes[new], self.since[new] = ({}, {}), [None, 0.0, None, 0.0]
 
     def told(self, side: int) -> bool:
         """Whether our car's own camera tells of the line on that side."""
@@ -685,6 +730,44 @@ def between(eye: Eye, left, right, color, alpha: float, end: float | None = None
     return np.stack([px, py], axis=-1), rgba(color, alpha * side_fade(px) * far_fade(y)[:, None])
 
 
+class Trip:
+    """v53: of this drive, for the screen in P: how often the automatic driving ended while we drove, and the longest way that it drove in one go.
+    The rest Carrot's trip report knows (state.trip_report), and with it a new drive begins here as well."""
+    LEAST_MPS, SHORT_S = 2.0, 1.0            # slower it may end as it likes; gone for so short it has not ended
+
+    def __init__(self) -> None:
+        self.begin()
+        self.total_m: float | None = None     # what was driven before we looked is not ours to tell
+
+    def begin(self) -> None:
+        self.ended, self.longest_m, self.way_m, self.total_m, self.gone, self.speed = 0, 0.0, 0.0, 0.0, None, 0.0
+
+    def see(self, state, now: float) -> None:
+        report = getattr(state, "trip_report", None)
+        if report is None:
+            return
+        if self.total_m is None:
+            self.total_m = report.distance_m
+        if report.distance_m < self.total_m - 1.0:
+            self.begin()
+        drove, self.total_m = max(0.0, report.distance_m - self.total_m), report.distance_m
+        speed = abs(getattr(state, "speed_kph", 0.0) or 0.0) / 3.6
+        if state.cruise_display_state == "engaged" and state.onroad:
+            self.way_m, self.gone = self.way_m + drove, None
+            self.longest_m, self.speed = max(self.longest_m, self.way_m), speed
+        elif self.way_m > 0.0:
+            self.gone = now if self.gone is None else self.gone
+            if now - self.gone >= self.SHORT_S:
+                self.ended += self.speed > self.LEAST_MPS
+                self.way_m, self.gone = 0.0, None
+
+    def text(self, metric: bool = True) -> str:
+        if self.longest_m < 100.0:
+            return ""
+        far = f"{self.longest_m / 1000:.1f} km" if metric else f"{self.longest_m / 1609.344:.1f} mi"
+        return f"해제 {self.ended}번 · 최장 {far}"
+
+
 def path_kind(state) -> str:
     if not state.lfa_active:
         return "hand"
@@ -714,6 +797,7 @@ def path_grid(eye: Eye, state, stop_m: float | None) -> Grid | None:
 
 BAR_M, BAR_EVERY_M = 0.5, 1.0
 PAINT_NAMES = {"white": WHITE_PAINT, "yellow": YELLOW_PAINT, "blue": BLUE_PAINT}
+COLOR_CODES = {"white": 1, "yellow": 2, "blue": 3}        # the tens of what our car's camera tells
 GUIDES = {"pink": (232, 96, 150), "green": (66, 190, 110)}
 
 
@@ -1020,6 +1104,63 @@ class Kinds:
         return out
 
 
+class Vans:
+    """v53: a van or a minibus is no truck. The network takes one for a truck or for a car, but how large it is, the picture tells once the radar knows
+    how far off: in the EV6 a Starex was 1.85 m wide and as high, a bus 2.55 m wide, and cars are a fifth wider than high."""
+    LEAST = 5                                 # looks
+    STAYS, COMES = (0.88, 1.5), (0.96, 1.12)   # how high for its width it is to stay one, and to become one; a small lorry is narrower
+    WIDE, TALL = (1.5, 2.2), ((1.7, 2.9), (1.8, 2.4))    # m; the height to stay one: on a wet road he seems to go on below his
+                                              # wheels; and to become one: an SUV is 1.75 m high at times
+    CAR = 1.6, 0.9                            # no lorry is so low, and so low for its width
+    LORRY = 0.15                              # so often the network has to call it one: a Range Rover is as large as a van, and hardly ever was
+    SURE, SUV = 20, 2.1                       # and after so many looks one so low (m) that hardly ever was is none
+    KEPT_S = 3.0
+
+    def __init__(self) -> None:
+        self.known: dict[int, dict] = {}
+
+    def kind(self, now: float, one: dict, rear: float | None) -> str:
+        """What he is, by what the network says and by his size"""
+        van = self.update(now, one, rear)
+        if van:
+            return "van"
+        size = self.known.get(one.get("id"))
+        if one["kind"] != "truck" or size is None or size["looks"] < self.LEAST or size["wide"] >= self.WIDE[1]:
+            return one["kind"]
+        low = size["high"] < min(self.CAR[0], self.CAR[1] * size["wide"])
+        slip = size["looks"] >= self.SURE and size["lorry"] < self.LORRY * size["looks"] and size["high"] < self.SUV
+        return "car" if low or slip else "truck"
+
+    def update(self, now: float, one: dict, rear: float | None) -> bool | None:
+        """one: of ev6_cars.Others.view(); rear: how far off he is by the radar. Whether it is a van; None: not known"""
+        self.known = {i: v for i, v in self.known.items() if now - v["at"] < self.KEPT_S}
+        size, number = one.get("size"), one.get("id")
+        if number not in self.known:              # he was lost for a moment, and has got another number
+            before = [i for i, v in self.known.items() if now - v["at"] > 0.15 and abs(v["x"] - one["x"]) < 3.0 + 0.1 * one["x"] and abs(v["y"] - one["y"]) < 1.3]
+            if before:
+                self.known[number] = self.known.pop(before[0])
+        old = self.known.get(number)
+        if size and one["kind"] in ("car", "truck") and one["faces"] and (old is None or old["seen"] != one["seen"]) and 5.0 < (rear or size[2]) < 35.0:
+            wide, high = size[0] * (rear or size[2]), size[1] * (rear or size[2])
+            if old is None:
+                old = self.known[number] = dict(wide=wide, high=high, looks=0, lorry=0, van=None, at=now, seen=None)
+            part = max(0.15, 1.0 / (old["looks"] + 1))
+            old["wide"], old["high"] = old["wide"] + (wide - old["wide"]) * part, old["high"] + (high - old["high"]) * part
+            old["looks"], old["seen"], old["lorry"] = old["looks"] + 1, one["seen"], old["lorry"] + (one["kind"] == "truck")
+            if old["looks"] >= self.LEAST:
+                fits = self.WIDE[0] < old["wide"] < self.WIDE[1] and self.TALL[not old["van"]][0] < old["high"] < self.TALL[not old["van"]][1]
+                least, most = self.STAYS if old["van"] else self.COMES
+                taken = bool(old["van"]) or old["lorry"] >= self.LORRY * old["looks"]
+                old["van"] = fits and taken and least < old["high"] / old["wide"] < most
+        if old is None:
+            return None
+        old.update(at=now, x=one["x"], y=one["y"])
+        return old["van"]
+
+
+VAN = 1 << 30                 # instead of a number: he is a van and drawn as the coloured one
+
+
 class Looks:
     """v48: which of the coloured cars somebody is drawn as. That went by the number of whoever followed him: the radar and the picture have numbers of
     their own, and give him a new one when they had lost him, so that an SUV became a van. Here it goes by his place."""
@@ -1028,8 +1169,8 @@ class Looks:
     def __init__(self) -> None:
         self.known: list[dict] = []
 
-    def update(self, now: float, places: list) -> list:
-        """places: (ahead, to the right, his number) each; the number that he is drawn by"""
+    def update(self, now: float, places: list, van: int | None = None) -> list:
+        """places: (ahead, to the right, his number) each; the number that he is drawn by. van: the one that VAN stands for"""
         self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.KEPT_S]
         pairs = sorted((abs(x - one["x"]) + 2.0 * abs(y - one["y"]), i, k) for i, (x, y, _) in enumerate(places) for k, one in enumerate(self.known)
                        if abs(x - one["x"]) < 2.5 + 0.1 * max(x, 0.0) and abs(y - one["y"]) < 1.5)
@@ -1044,12 +1185,14 @@ class Looks:
             if one is None:
                 one = dict(number=number)
                 self.known.append(one)
+            elif number == VAN:
+                one["number"] = VAN
             one.update(x=x, y=y, at=now)
-            out.append(one["number"])
+            out.append(van if one["number"] == VAN and van is not None else one["number"])
         return out
 
 
-def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0) -> list:
+def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None, now: float = 0.0, vans: Vans | None = None) -> list:
     """vehicles: (box, its middle ahead, to the right) that the car's own sensors tell of; found: ev6_cars.Others.view(). Who is in both
     keeps his place, which the radar knows better, and is drawn as what the picture shows; who is only in the picture is added."""
     near = []
@@ -1064,12 +1207,17 @@ def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None,
         if i not in pairs and k not in taken:
             pairs[i] = k
             taken.add(k)
+    if vans is not None:
+        rears = {k: vehicles[i][1] - vehicles[i][0].length_m * 0.5 for i, k in pairs.items()}
+        found = [dict(one, kind=vans.kind(now, one, rears.get(k))) for k, one in enumerate(found)]
     shown = [found[pairs[i]]["kind"] if i in pairs else None for i in range(len(vehicles))]
     if kinds is not None:
         shown = kinds.update(now, [(middle - box.length_m * 0.5, right, kind) for (box, middle, right), kind in zip(vehicles, shown)])
     out = []
     for (box, middle, right), kind in zip(vehicles, shown):
-        if kind in (None, "car"):
+        if kind == "van":
+            out.append((dataclasses.replace(box, model_key=VAN), middle, right))
+        elif kind in (None, "car"):
             out.append((box, middle, right))
         else:
             other = Other(kind, sizes[kind], (box.forward_x, box.forward_y), box)
@@ -1086,7 +1234,8 @@ def joined(vehicles: list, found: list, sizes: dict, kinds: Kinds | None = None,
         double = any(abs(middle - m) < 0.5 * (size[1] + box.length_m) + 1.0 and abs(one["y"] - r) < 0.5 * (size[0] + box.width_m)
                      for box, m, r in vehicles)
         if not double and NEAR_M < middle < 110.0 and abs(one["y"]) < 9.0:
-            out.append((Other(one["kind"], size, forward, None, one["shade"], int(one.get("id", 0))), middle, one["y"]))
+            van = one["kind"] == "van"
+            out.append((Other("car" if van else one["kind"], size, forward, None, one["shade"], VAN if van else int(one.get("id", 0))), middle, one["y"]))
     return out
 
 

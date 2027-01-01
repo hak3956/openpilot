@@ -38,7 +38,7 @@ MAX_MAP_VERTICES = 60000
 CLAY_FILE = Path(__file__).resolve().parent / "assets/ev6_clay_car.npz"
 CLAY_ON = Path("/data/ev6_clay_on")
 OTHERS_FILE = CLAY_FILE.with_name("ev6_clay_others.npz")      # v32, only on a Jetson: a truck, a motorcycle, a person
-SIZES = {"car": (1.9, 4.6, 1.6), "truck": (2.4, 7.0, 2.9), "moto": (0.85, 2.0, 1.7), "ped": (0.65, 0.4, 1.75)}   # width, length, height
+SIZES = {"car": (1.9, 4.6, 1.6), "truck": (2.4, 7.0, 2.9), "moto": (0.85, 2.0, 1.7), "ped": (0.65, 0.4, 1.75), "van": (1.92, 5.1, 1.95)}   # width, length, height
 CLAY, CLAY_LEAD = (190, 179, 164), (232, 222, 208)
 COOL, COOL_LEAD = (150, 156, 164), (182, 188, 196)      # the same beside the coloured cars
 
@@ -138,6 +138,7 @@ class Screen:
         self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
         self.kinds = M.Kinds()                        # v37
         self.looks = M.Looks()                        # v48
+        self.vans, self.van = M.Vans(), None          # v53
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
         self.road = None                              # v44: the road as its paint shows it
@@ -405,10 +406,13 @@ class Screen:
                 others.stop()
                 cr.EV6_OTHERS = None
         self.road, roads = None, getattr(cr, "EV6_ROADS", None)
+        self.anim.paints.seen = {}
         if roads is not None:                           # v44
             try:
                 self.road = roads.look(state.speed_kph / 3.6)
                 self.marks = M.both(self.marks, roads.paint())
+                self.anim.paints.seen = {} if self.road is None else {
+                    one.place: M.COLOR_CODES[one.color] for one in self.road.lines if getattr(one, "certain", False) and one.color in M.COLOR_CODES}   # v53
             except Exception as exc:
                 if os.environ.get("EV6_MODE3_STRICT"):
                     raise
@@ -418,7 +422,7 @@ class Screen:
         if found or self.kinds.known:
             if self.others is None:
                 self.others = {kind: clay_model(OTHERS_FILE, kind + "_") for kind in ("truck", "moto", "ped")}
-            out = M.joined(out, found or [], SIZES, self.kinds, time.monotonic())
+            out = M.joined(out, found or [], SIZES, self.kinds, time.monotonic(), self.vans)
         out = self.same_looks(out)
         return sorted(out, key=lambda item: -item[1])
 
@@ -427,7 +431,14 @@ class Screen:
         if not self.r._other_vehicle_models:
             return vehicles
         cars = [i for i, v in enumerate(vehicles) if getattr(v[0], "kind", "car") == "car"]
-        numbers = self.looks.update(time.monotonic(), [(vehicles[i][1], vehicles[i][2], self.r._other_model_index(vehicles[i][0])) for i in cars])
+        van, count = self.van_model(), len(self.r._other_vehicle_models)
+
+        def number(box) -> int:
+            if box.model_key == M.VAN:
+                return M.VAN
+            chosen = self.r._other_model_index(box)
+            return (chosen + 1) % count if chosen == van and self.others is not None else chosen     # the camera would have told of a van
+        numbers = self.looks.update(time.monotonic(), [(vehicles[i][1], vehicles[i][2], number(vehicles[i][0])) for i in cars], van)
         for i, number in zip(cars, numbers):
             box, middle, right = vehicles[i]
             if box.model_key != number:
@@ -437,6 +448,15 @@ class Screen:
                     box = dataclasses.replace(box, model_key=number)
                 vehicles[i] = box, middle, right
         return vehicles
+
+    def van_model(self) -> int | None:
+        """v53: which of the coloured cars is a van, in the order of Carrot's _load_other_vehicle_models"""
+        if self.van is None:
+            import cluster_renderer as cr
+            names = sorted(path.name for path in cr.OTHER_VEHICLE_MODELS_DIR.glob("*.obj")) if cr.OTHER_VEHICLE_MODELS_DIR.is_dir() else []
+            names = names if len(names) == len(self.r._other_vehicle_models) else []
+            self.van = next((i for i, name in enumerate(names) if "staria" in name), -1)
+        return self.van if self.van >= 0 else 0
 
     @staticmethod
     def shadow(eye: M.Eye, right, middle, width, length):
@@ -925,6 +945,7 @@ def prepare(renderer, state) -> bool:
     """Draws the screen aside, before the frame's own render target is bound. False: the normal screen is to be shown."""
     import cluster_renderer as cr
 
+    trip(renderer, state)
     ready = compose(renderer, state)
     if getattr(cr, "EV6_WEB", None) is not None:          # v41, only on a Jetson: the page in a browser
         import ev6_web
@@ -937,6 +958,30 @@ def prepare(renderer, state) -> bool:
             return renderer._ev6_mode3
         ev6_web.show(renderer, state, look, lambda: extras_here(renderer))
     return ready
+
+
+def trip(renderer, state) -> None:
+    """v53: counts for the screen in P, and has it drawn there below "자동주행", in Korean"""
+    if getattr(renderer, "_ev6_trip", None) is None:
+        renderer._ev6_trip = M.Trip()
+        plain = getattr(renderer, "_ev6_draw_park_screen", None)
+        if plain is not None:
+            def parked(state) -> None:
+                plain(state)
+                words = renderer._ev6_trip.text(renderer.is_metric) if renderer.language == "ko" else ""
+                if words:
+                    import cluster_renderer as cr
+                    rl.rl_push_matrix()
+                    rl.rl_scalef(renderer.width / cr.DESIGN_WIDTH, renderer.height / cr.DESIGN_HEIGHT, 1.0)
+                    colors = cr.EV6_PARK_COLORS_DARK if renderer._current_theme().is_dark else cr.EV6_PARK_COLORS_LIGHT
+                    renderer._draw_text(words, 1420, 408, 24, colors["muted"], "left")
+                    rl.rl_pop_matrix()
+            renderer._ev6_draw_park_screen = parked
+    try:
+        renderer._ev6_trip.see(state, time.monotonic())
+    except (AttributeError, TypeError, ValueError):       # Carrot's report is another one: then without
+        if os.environ.get("EV6_MODE3_STRICT"):
+            raise
 
 
 def compose(renderer, state) -> bool:
