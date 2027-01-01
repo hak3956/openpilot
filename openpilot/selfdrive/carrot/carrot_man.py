@@ -462,6 +462,8 @@ class CarrotMan:
       return [],[],300
 
     current_position = (self.carrot_serv.vpPosPointLon, self.carrot_serv.vpPosPointLat)
+    if current_position == (0., 0.):  # EV6 HUD sync v57: no position, so no place on the route either
+      return [], [], 300
     _, self.navi_points_start_index, start_point = get_path_after_distance(
       self.navi_points_start_index, self.navi_points, current_position, 0.)
     if start_point is None:
