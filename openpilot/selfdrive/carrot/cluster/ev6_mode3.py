@@ -1053,6 +1053,9 @@ def drawn(box, middle: float) -> tuple[float, tuple[float, float, float]]:
 # and how high a wheel is from its middle (jetson/web/app.js has the same)
 WHEELS = {"carnival": (0.3898, -0.2552, 0.0775, 0.250), "ev9": (0.3792, -0.2796, 0.0820, 0.270), "ioniq5": (0.3057, -0.3370, 0.0795, 0.260),
           "sportage": (0.3042, -0.2835, 0.0800, 0.260), "staria": (0.4212, -0.2649, 0.0755, 0.250), "tucson": (0.3024, -0.2871, 0.0768, 0.246)}
+# v55: a truck's and a motorcycle's are one piece with the rest: wheels of our own are put over them. Ahead of the middle as shares of the length,
+# how high from its middle as a share of the height, the outer side and how wide as shares of the width; 0 outside: one in the middle
+PUT_ON = {"truck": ((0.296, -0.241), 0.218, 0.452, 0.17), "moto": ((0.344, -0.363), 0.186, 0.0, 0.29)}
 ROLL_KPH, ROLL_RPS = 110.0, 0.42          # a wheel turns that often in a second at that speed: more, and ten pictures a second show it going backwards
 STANDS_KPH = 1.5
 
@@ -1061,6 +1064,37 @@ def rolls(kph: float) -> float:
     """v54: how fast a wheel is shown to turn, 0 to 1. The real one is too fast for a screen from walking speed on. Each speed has its own, up to
     ROLL_KPH; before, all above 5 km/h looked the same."""
     return min(1.0, max(0.0, abs(kph) / ROLL_KPH)) ** 0.7
+
+
+def put_on(kind: str, size, forward, place, right) -> list:
+    """(to the right, ahead, its middle's height and how large it is, how wide) in m of each wheel that is put on, in the drawing's metres"""
+    if kind not in PUT_ON:
+        return []
+    hubs, high, outside, wide = PUT_ON[kind]
+    long = math.hypot(*forward) or 1.0
+    fx, fy = forward[0] / long, forward[1] / long
+    sides = (-(outside - wide * 0.5), outside - wide * 0.5) if outside else (0.0,)
+    return [(right + fx * hub * size[1] + fy * side * size[0], place + fy * hub * size[1] - fx * side * size[0], high * size[2], wide * size[0])
+            for hub in hubs for side in sides]
+
+
+def round_wheel(steps: int = 40, spokes: int = 5) -> tuple[np.ndarray, np.ndarray]:
+    """A wheel 1 m wide (x) and from its middle 1 m large, with bright spokes and a tread: (triangles, 3, 3), their colours (triangles, 3)"""
+    points, colors = [], []
+    angle = np.arange(steps + 1) * math.tau / steps
+    ring = np.stack([np.cos(angle), np.sin(angle)], 1)
+    for i in range(steps):
+        a, b = ring[i], ring[i + 1]
+        tread = 108 if i % 5 < 2 else 16
+        quads = [((-0.5, *a), (0.5, *a), (0.5, *b), (-0.5, *b), tread)]
+        for side in (-0.5, 0.5):
+            spoke = 205 if (i * spokes / steps) % 1.0 < 0.5 else 14
+            for near, far, grey in ((0.0, 0.2, 205), (0.2, 0.72, spoke), (0.72, 1.0, 16)):
+                quads.append(((side, *(near * a)), (side, *(far * a)), (side, *(far * b)), (side, *(near * b)), grey))
+        for p, q, r, s, grey in quads:
+            points += [(p, q, r), (p, r, s)]
+            colors += [(grey, grey, grey)] * 2
+    return np.array(points, np.float32), np.array(colors, np.uint8)
 
 
 def wheel_corners(points, wheels) -> np.ndarray:
@@ -1195,8 +1229,9 @@ class Looks:
     def __init__(self) -> None:
         self.known: list[dict] = []
 
-    def update(self, now: float, places: list, van: int | None = None) -> list:
-        """places: (ahead, to the right, his number) each; the number that he is drawn by. van: the one that VAN stands for"""
+    def update(self, now: float, places: list, van: int | None = None, back=None) -> list:
+        """places: (ahead, to the right, his number) each; the number that he is drawn by. van: the one that VAN stands for. back: {which of them: his
+        number} of those who are known to go on from where they were drawn (v55)"""
         self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.KEPT_S]
         pairs = sorted((abs(x - one["x"]) + 2.0 * abs(y - one["y"]), i, k) for i, (x, y, _) in enumerate(places) for k, one in enumerate(self.known)
                        if abs(x - one["x"]) < 2.5 + 0.1 * max(x, 0.0) and abs(y - one["y"]) < 1.5)
@@ -1209,10 +1244,12 @@ class Looks:
         for i, (x, y, number) in enumerate(places):
             one = met.get(i)
             if one is None:
-                one = dict(number=number)
+                one = dict(number=number if number == VAN or not back else back.get(i, number))
                 self.known.append(one)
             elif number == VAN:
                 one["number"] = VAN
+            elif back and i in back:
+                one["number"] = back[i]
             one.update(x=x, y=y, at=now)
             out.append(van if one["number"] == VAN and van is not None else one["number"])
         return out
@@ -1221,13 +1258,16 @@ class Looks:
 class Places:
     """v54: where somebody is drawn. The radar and the picture take turns in telling of him and differ by metres, and the corner radars let those who
     stand wander about. He goes on from where he was drawn, and while he and we stand he stays there."""
-    LOST_S, EASE_S = 0.6, 0.4
+    LOST_S, EASE_S = 0.65, 0.4
+    KNOWN_S, STAYS_S = 0.4, 0.35              # v55: whoever was there so long is drawn on so long when nobody tells of him, and is gone after LOST_S
     STILL_KPH, GOES_KPH = 2.0, 5.0            # he stands below the one, and goes above the other
     JUMP_M = 1.5                              # the same one tells of him, but farther off than he can have gone
 
     def __init__(self) -> None:
         self.known: list[dict] = []
         self.last: float | None = None
+        self.ones: list[dict] = []
+        self.back: dict = {}                      # v55: whoever was drawn before: as he was
         self.wheels: list[tuple[float, float]] = []        # of each of the last update: how far his wheels have turned, rad; his speed, km/h
 
     def update(self, now: float, places: list, standing: bool, kph: float = 0.0) -> list:
@@ -1235,6 +1275,15 @@ class Places:
         dt = 0.0 if self.last is None else min(max(now - self.last, 0.0), 0.3)
         self.last = now
         self.known = [one for one in self.known if 0.0 <= now - one["at"] <= self.LOST_S]
+
+        def goes_on(one) -> None:                 # v55: where he is by now, when nobody tells of him
+            goes = 0.0 if one["still"] else (one["pace"] or 0.0) * dt
+            one.update(x=one["x"] + goes, raw=(one["raw"][0] + goes, one["raw"][1]), lost=True)
+            one["turned"] = (one["turned"] + math.tau * ROLL_RPS * rolls(one["goes"]) * dt) % math.tau
+        before = [one for one in self.known if not one["lost"]]
+        for one in self.known:
+            if one["lost"]:
+                goes_on(one)
         pairs = sorted((abs(x - one["x"]) + 2.0 * abs(y - one["y"]), i, k) for i, (x, y, *_) in enumerate(places) for k, one in enumerate(self.known)
                        if abs(x - one["x"]) < 2.0 + 0.15 * max(x, 0.0) and abs(y - one["y"]) < 1.3)
         met, taken = {}, set()
@@ -1242,11 +1291,16 @@ class Places:
             if i not in met and k not in taken:
                 met[i] = self.known[k]
                 taken.add(k)
-        out, self.wheels = [], []
+        here = {id(one) for one in met.values()}
+        self.back = {i: one["box"] for i, one in met.items() if one["box"] is not None}
+        for one in before:
+            if id(one) not in here:
+                goes_on(one)
+        out, self.wheels, self.ones = [], [], []
         for i, (x, y, by, speed, lead) in enumerate(places):
             one = met.get(i)
             if one is None:
-                one = dict(off=[0.0, 0.0], pace=None, still=False, kph=None, turned=0.0)
+                one = dict(off=[0.0, 0.0], pace=None, still=False, kph=None, turned=0.0, goes=0.0, since=now, box=None, beside=())
                 self.known.append(one)
             else:
                 moved = x - one["raw"][0], y - one["raw"][1]
@@ -1264,14 +1318,49 @@ class Places:
                     one["pace"] = pace if one["pace"] is None else one["pace"] + (pace - one["pace"]) * min(1.0, dt / 0.3)
                 if not held:
                     one["off"] = [off * math.exp(-dt / self.EASE_S) for off in one["off"]]
-            one.update(raw=(x, y), x=x + one["off"][0], y=y + one["off"][1], by=by, at=now)
+            one.update(raw=(x, y), x=x + one["off"][0], y=y + one["off"][1], by=by, at=now, lost=False)
             out.append((one["x"], one["y"]))
+            self.ones.append(one)
             if speed is None:                     # nobody tells: as he comes nearer or not, else as we do
                 speed = kph + 3.6 * (one["pace"] or 0.0)
             one["kph"] = speed if one["kph"] is None else one["kph"] + (speed - one["kph"]) * min(1.0, dt / 0.3)
             goes = 0.0 if one["still"] or abs(one["kph"]) < STANDS_KPH else abs(one["kph"])
             one["turned"] = (one["turned"] + math.tau * ROLL_RPS * rolls(goes) * dt) % math.tau
+            one["goes"] = goes
             self.wheels.append((one["turned"], goes))
+        return out
+
+    @staticmethod
+    def instead(one: dict, middle: float, other: dict, there: tuple) -> bool:
+        """Whether the other is where he would be, or is he himself, farther on than was to be expected"""
+        box, m, y = there
+        aside = abs(one["y"] - y)
+        if any(other is his for his in one["beside"]):       # the two were told of together: one behind the other, or the same one twice
+            return abs(middle - m) < 0.35 * (one["box"].length_m + box.length_m) and aside < 0.5 * (one["box"].width_m + box.width_m)
+        return (abs(middle - m) < 0.5 * (one["box"].length_m + box.length_m) + 0.5 and aside < 0.5 * (one["box"].width_m + box.width_m)
+                or other["since"] == other["at"] and abs(middle - m) < 12.0 and aside < 1.5)
+
+    def missing(self, now: float, drawn: list) -> list:
+        """v55, after update(): (one like him, his middle ahead, to the right, his wheels) of those whom nobody has told of for a moment. The radar and
+        the picture lose somebody for 0.1 to 0.4 s again and again. drawn: (box, middle, right) of the others, in the order of update()"""
+        for one, (box, *_) in zip(self.ones, drawn):
+            one.update(box=box, beside=self.ones)
+        out = []
+        for one in self.known:
+            box, gone = one["box"], now - one["at"]
+            if not one["lost"] or box is None or one["at"] - one["since"] < self.KNOWN_S:
+                continue
+            middle = one["x"] + box.length_m * 0.5
+            if middle < NEAR_M or any(self.instead(one, middle, *there) for there in zip(self.ones, drawn)):
+                one["box"] = None                 # until he is told of again
+                continue
+            shade = min(1.0, (self.LOST_S - gone) / (self.LOST_S - self.STAYS_S)) * getattr(box, "shade", 1.0)
+            if shade <= 0.02:
+                continue
+            like = Other(getattr(box, "kind", "car"), (box.width_m, box.length_m, box.height_m), (box.forward_x, box.forward_y), None, shade, box.model_key,
+                         one["goes"])
+            like.body_color, like.label = box.body_color, box.label
+            out.append((like, middle, one["y"], (one["turned"], one["goes"])))
         return out
 
 

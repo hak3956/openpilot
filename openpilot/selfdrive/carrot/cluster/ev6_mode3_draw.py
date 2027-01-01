@@ -228,6 +228,29 @@ class Turning:
                             rl.ShaderUniformDataType.SHADER_UNIFORM_VEC4)
 
 
+class Wheel:
+    """v55: a wheel to put on somebody whose own are one piece with him"""
+    def __init__(self) -> None:
+        points, colors = M.round_wheel()
+        mesh = rl.Mesh()
+        mesh.triangleCount, mesh.vertexCount = len(points), len(points) * 3
+        paint = np.full((len(points) * 3, 4), 255, np.uint8)
+        paint[:, :3] = np.repeat(colors, 3, axis=0)
+        for name, kind, values in (("vertices", "float *", points.reshape(-1, 3)), ("colors", "unsigned char *", paint)):
+            data = np.ascontiguousarray(values).tobytes()
+            memory = rl.mem_alloc(len(data))
+            rl.ffi.buffer(memory, len(data))[:] = data
+            setattr(mesh, name, rl.ffi.cast(kind, memory))
+        held = rl.ffi.new("Mesh *", mesh)
+        rl.upload_mesh(held, False)
+        self.model = rl.load_model_from_mesh(held[0])
+
+    def draw(self, right, ahead, large, wide, turned, yaw, shade) -> None:
+        self.model.transform = rl.matrix_multiply(rl.matrix_scale(wide, large, large), rl.matrix_rotate_x(-turned))
+        grey = 255.0 * shade
+        rl.draw_model_ex(self.model, rl.Vector3(right, ahead, large), rl.Vector3(0.0, 0.0, 1.0), yaw, rl.Vector3(1.0, 1.0, 1.0), color((grey, grey, grey)))
+
+
 class Screen:
     def __init__(self, renderer) -> None:
         self.r = renderer
@@ -248,7 +271,7 @@ class Screen:
         self.kinds = M.Kinds()                        # v37
         self.looks = M.Looks()                        # v48
         self.places, self.roadside = M.Places(), M.Roadside()                 # v54
-        self.turning, self.rolling = None, {}          # v54: id of a box: how far his wheels have turned, his speed
+        self.turning, self.put_on, self.rolling = None, None, {}          # v54: id of a box: how far his wheels have turned, his speed
         self.vans, self.van = M.Vans(), None          # v53
         self.marks: list[dict] = []                   # v38: painted on the road; v41: posts
         self.junctions: list = []                     # v41
@@ -543,6 +566,9 @@ class Screen:
             abs(state.speed_kph or 0.0) < 1.0, abs(state.speed_kph or 0.0))          # v54
         out = self.same_looks([(box, rear + box.length_m * 0.5, right) for (box, _, _), (rear, right) in zip(out, places)])
         self.rolling = {id(box): wheel for (box, _, _), wheel in zip(out, self.places.wheels)}
+        for box, middle, right, wheel in self.places.missing(time.monotonic(), out):       # v55
+            out.append((box, middle, right))
+            self.rolling[id(box)] = wheel
         return sorted(out, key=lambda item: -item[1])
 
     def same_looks(self, vehicles: list) -> list:
@@ -557,7 +583,9 @@ class Screen:
                 return M.VAN
             chosen = self.r._other_model_index(box)
             return (chosen + 1) % count if chosen == van and self.others is not None else chosen     # the camera would have told of a van
-        numbers = self.looks.update(time.monotonic(), [(vehicles[i][1], vehicles[i][2], number(vehicles[i][0])) for i in cars], van)
+        numbers = self.looks.update(time.monotonic(), [(vehicles[i][1], vehicles[i][2], number(vehicles[i][0])) for i in cars], van,
+                                    {n: self.places.back[i].model_key for n, i in enumerate(cars) if i in self.places.back
+                                     and getattr(self.places.back[i], "kind", "car") == "car"})
         for i, number in zip(cars, numbers):
             box, middle, right = vehicles[i]
             if box.model_key != number:
@@ -613,9 +641,12 @@ class Screen:
                 paint = cr.VEHICLE_CUTIN_TINT if box.cut_in else lead if box.primary else plain
                 shade = (0.45 + 0.55 * float(M.far_fade(middle))) * box.shade
                 place, size = M.drawn(box, middle)
-                rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, place, 0.0), up,
-                                 math.degrees(math.atan2(-box.forward_x, box.forward_y)),
+                yaw = math.degrees(math.atan2(-box.forward_x, box.forward_y))
+                rl.draw_model_ex(self.others[box.kind], rl.Vector3(right, place, 0.0), up, yaw,
                                  rl.Vector3(*size), color([c * shade for c in paint[:3]]))
+                for wheel in M.put_on(box.kind, size, (box.forward_x, box.forward_y), place, right) if middle < 45.0 else ():       # v55
+                    self.put_on = self.put_on or Wheel()
+                    self.put_on.draw(*wheel, self.rolling.get(id(box), (0.0, 0.0))[0], yaw, shade)
             vehicles = [v for v in vehicles if not any(v is other for other in others)]
             if self.clay is not None:
                 for box, middle, right in vehicles:
