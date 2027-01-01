@@ -281,6 +281,7 @@ class Screen:
         self.slowly = M.Slowly()                      # v43
         self.calm = M.Light()                         # v51
         self.back = BACK.Anim()                       # v59: in R
+        self.near = BACK.Near()                       # v60: in D, something close before us
         self.vehicles: list = []
         self.others: dict | None = None               # v32: their models, once somebody is found
         self.fine = self.fine_car()
@@ -467,9 +468,10 @@ class Screen:
         low = calm_alert(state) is not None or getattr(getattr(state.navi_live, "route", None), "remaining_distance_m", 0) > 0
         eye, vehicles = self.look(state, now, low)      # may build meshes: before the target is bound
         back = self.back                                # v59: in R from above; on the way there and back a little of both
-        back.update(self.r._ev6_reverse_screen_active(state), BACK.told(), state.steering_angle_deg, now)
-        if back.k > 0.0:
-            eye = BACK.Above(*eye.stands, back.e)
+        told, reverse = BACK.told(), self.r._ev6_reverse_screen_active(state)
+        back.update(reverse, told, state.steering_angle_deg, now)
+        self.near.update(not reverse and M.ego_kph(state) < BACK.NEAR_KPH, told, now)
+        eye = BACK.camera(eye, back, self.near)
         fine = self.fine if cr.ego_model_name(state.car_fingerprint) == "ev6" else None
         if fine is not None:
             fine.draw(eye, signal_lights, M.stop_lights(state), M.ego_kph(state) * back.leaves)
@@ -485,6 +487,7 @@ class Screen:
                     for box, middle, right in vehicles:
                         place, (width, length, _) = M.drawn(box, middle)
                         grids.append(self.shadow(eye, right, place, width, length))
+                    grids += BACK.before(eye, self.near)
                 if back.k > 0.0:
                     grids = self.ground_back(eye, state, grids)
                 self.ground.draw(grids)
@@ -1384,7 +1387,7 @@ def compose(renderer, state) -> bool:
         if screen is None:
             screen = renderer._ev6_mode3 = Screen(renderer)
         if parked:
-            screen.back = BACK.Anim()
+            screen.back, screen.near = BACK.Anim(), BACK.Near()
             screen.compose_parked(state, extras_here(renderer), now)
             renderer._ev6_park_ready = True
         else:

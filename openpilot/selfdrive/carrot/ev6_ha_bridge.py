@@ -475,23 +475,23 @@ class SocReader:
 
 
 class CarReader(SocReader):
-  """v59, for the Jetson's HUD: the state of charge and, while the car goes back, the warning around it. One reader of 'can' for both."""
+  """v59, for the Jetson's HUD: the state of charge and, while it is asked to watch, the warning around the car. One reader of 'can' for both."""
 
   def __init__(self):
-    self._back = threading.Event()
+    self._watched = threading.Event()
     self._steps: tuple | None = None
     self._steps_time = -math.inf
     super().__init__()
 
-  def going_back(self, on: bool) -> None:
-    if on != self._back.is_set():
-      self._back.set() if on else self._back.clear()
+  def watch(self, on: bool) -> None:
+    if on != self._watched.is_set():
+      self._watched.set() if on else self._watched.clear()
 
   def warning(self) -> tuple | None:
-    """As warning_from_can(). None: not in R, or the car does not tell."""
+    """As warning_from_can(). None: not watched, or the car does not tell."""
     with self._lock:
       steps, age = self._steps, time.monotonic() - self._steps_time
-    return steps if self._back.is_set() and age < WARNING_MAX_AGE_S else None
+    return steps if self._watched.is_set() and age < WARNING_MAX_AGE_S else None
 
   def _run(self) -> None:
     import openpilot.cereal.messaging as messaging
@@ -502,8 +502,8 @@ class CarReader(SocReader):
         if sock is None:
           sock = messaging.sub_sock("can", conflate=True, timeout=200)
         now = time.monotonic()
-        if not self._back.is_set() and now < due:
-          self._back.wait(min(5.0, due - now))
+        if not self._watched.is_set() and now < due:
+          self._watched.wait(min(5.0, due - now))
           continue
         msg = messaging.recv_one(sock)
         now = time.monotonic()
@@ -515,7 +515,7 @@ class CarReader(SocReader):
             due = now + SOC_REFRESH_S
           elif now >= due + 3.0:
             due = now + 5.0
-        if self._back.is_set() and msg is not None:
+        if self._watched.is_set() and msg is not None:
           told = warning_from_can(msg.can)
           if told is not None:
             with self._lock:

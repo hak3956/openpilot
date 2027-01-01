@@ -154,12 +154,15 @@ def cabin_text(state: dict) -> str:
            CABIN_SAYS.get(seen["looks"], str(seen["looks"])) + (f" ({seen['fault']})" if seen.get("fault") else "")))
 
 
+WATCH_FROM_MPS, WATCH_TO_MPS = 12 / 3.6, 15 / 3.6
+
+
 # --- sent along with the display snapshot -------------------------------------------------------------------------------------
 class Sender:
   def __init__(self, messaging, position, car) -> None:
     self.sm = messaging.SubMaster(["carrotMan", "gpsLocation", "gpsLocationExternal", "carState"])
     self.position, self.car = position, car
-    self.look_at, self.flags = -math.inf, {}
+    self.look_at, self.flags, self.slow = -math.inf, {}, False
 
   def value(self, now: float) -> dict:
     if now >= self.look_at:
@@ -168,7 +171,9 @@ class Sender:
                     "web": web_access(), "cabin": cabin_wanted()}
     self.sm.update(0)
     p = self.position(self.sm)
-    self.car.going_back(str(self.sm["carState"].gearShifter) == "reverse")        # v59
+    gear, speed = str(self.sm["carState"].gearShifter), abs(self.sm["carState"].vEgo)
+    self.slow = speed < (WATCH_TO_MPS if self.slow else WATCH_FROM_MPS)
+    self.car.watch(gear == "reverse" or gear == "drive" and self.slow)            # v59: in R; v60: in D as well, the car warns below 10 km/h
     around = self.car.warning()
     at = time.localtime()                 # v36: the Jetson has neither a clock nor the time zone; seconds of the day
     clock = at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec if at.tm_year >= 2025 else None

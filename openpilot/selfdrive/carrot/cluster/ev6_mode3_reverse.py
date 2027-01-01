@@ -1,6 +1,7 @@
 """EV6 HUD patch v59, mode 3 in R: the camera rises from behind our car until it looks straight down, what belongs to driving fades out and what
 parking needs fades in: the way our rear takes, how near something is behind it, blind spots, the gear and the steering wheel. Back again when R
-is left. Drawn by ev6_mode3_draw.py.
+is left. Drawn by ev6_mode3_draw.py. v60, in D (Near): while the car warns of something close before us the camera rises part of the way and the same line
+is drawn on the road before our car; everything else stays.
 
 What is around us is the car's own warning (its CAN, read by ev6_ha_bridge.py on the comma): steps, no distances. A zone that nobody tells of,
 and one where the car finds nothing, have no line at all: "nothing there" is never claimed.
@@ -24,6 +25,9 @@ STAGE_M = {1: 0.90, 2: 0.45, 3: 0.22}
 PAINT = ((0.0, RED), (0.30, RED), (0.36, ORANGE), (0.58, ORANGE), (0.70, GREEN), (9.0, GREEN))
 FRONT_PX = 9.0, 42.0                                         # as the next two, before our car, where there is less room
 FAR_M, NEAR_PX, FAR_PX, POWER = 1.6, 20.0, 128.0, 0.75       # where a line comes from; how far behind the bumper 0 m and FAR_M are drawn
+# v60: how steep the camera gets in D, where our bumper is then and how large things are; the line has more room there than in R
+NEAR_E, NEAR_ROW, NEAR_SCALE, NEAR_LINE_PX = 0.62, 430.0, 62.0, (20.0, 128.0)
+NEAR_AFTER_S, NEAR_STAYS_S, NEAR_TAKES_S, NEAR_KPH = 0.6, 2.0, 0.9, 15.0    # something passing is no reason; the car tells of it below 10 km/h
 GEARS_CY, GEARS_PX, WHEEL = 292.0, 74.0, (1650.0, 232.0, 74.0)
 
 
@@ -61,22 +65,37 @@ class Above(M.Eye):
             self.rows = np.linspace(self.near, 30.0, 56)
 
 
-class Anim:
-    def __init__(self) -> None:
-        self.k, self.since, self.last, self.steer = 0.0, None, None, None
-        self.metres, self.seen = np.full(6, FAR_M), np.zeros(6)            # of each zone of told(): how far its line is, how much of it is there
+class Lines:
+    """Of each zone: how far its line is, how much of it is there."""
 
-    def update(self, back: bool, stages: tuple | None, steer, now: float) -> None:
+    def __init__(self, zones: int) -> None:
+        self.k, self.since, self.last = 0.0, None, None
+        self.metres, self.seen = np.full(zones, FAR_M), np.zeros(zones)
+
+    def step(self, now: float) -> float:
         dt, self.last = 0.0 if self.last is None else min(0.3, max(0.0, now - self.last)), now
-        self.since = None if not back else now if self.since is None else self.since
-        on = self.since is not None and now - self.since >= AFTER_S
-        self.k = float(np.clip(self.k + (dt if on else -dt) / TAKES_S, 0.0, 1.0))
-        for i, stage in enumerate(stages if stages is not None and on else (None,) * 6):
+        return dt
+
+    def follow(self, stages: tuple | None, dt: float) -> None:
+        for i, stage in enumerate(stages if stages is not None else (None,) * len(self.seen)):
             if stage:
                 if self.seen[i] <= 0.0:
                     self.metres[i] = FAR_M
                 self.metres[i] += (STAGE_M[stage] - self.metres[i]) * (1.0 - math.exp(-dt / 0.10))
             self.seen[i] = min(1.0, max(0.0, self.seen[i] + (dt if stage else -dt) / 0.25))
+
+
+class Anim(Lines):
+    def __init__(self) -> None:
+        super().__init__(6)                # as told()
+        self.steer = None
+
+    def update(self, back: bool, stages: tuple | None, steer, now: float) -> None:
+        dt = self.step(now)
+        self.since = None if not back else now if self.since is None else self.since
+        on = self.since is not None and now - self.since >= AFTER_S
+        self.k = float(np.clip(self.k + (dt if on else -dt) / TAKES_S, 0.0, 1.0))
+        self.follow(stages if on else None, dt)
         steer = float(steer) if isinstance(steer, (int, float)) and math.isfinite(steer) else 0.0
         self.steer = steer if self.steer is None else self.steer + (steer - self.steer) * (1.0 - math.exp(-dt / 0.08))
 
@@ -97,6 +116,37 @@ class Anim:
     def marks(self) -> float:
         """the metres on the ground make room for the car's own warning"""
         return self.comes * (1.0 - float(self.seen[:3].max()))
+
+
+class Near(Lines):
+    """v60, in D: up once the car has warned for a moment, down again when it has not for a while."""
+
+    def __init__(self) -> None:
+        super().__init__(3)                # left, middle, right before us
+        self.up, self.warned = False, -math.inf
+
+    def update(self, drives: bool, stages: tuple | None, now: float) -> None:
+        dt = self.step(now)
+        stages = stages[3:] if drives and stages is not None else None
+        if stages is not None and any(stages):
+            self.since, self.warned = now if self.since is None else self.since, now
+        elif now - self.warned > 0.3:      # between two steps it may say nothing for a moment
+            self.since = None
+        self.up = drives and (self.up and now - self.warned < NEAR_STAYS_S or self.since is not None and now - self.since >= NEAR_AFTER_S)
+        self.k = float(np.clip(self.k + (dt if self.up else -dt) / NEAR_TAKES_S, 0.0, 1.0))
+        self.follow(stages if self.k > 0.0 else None, dt)
+
+    @property
+    def e(self) -> float:
+        return NEAR_E * float(M.smooth(self.k))
+
+
+def camera(eye, back: Anim, near: Near):
+    """Where it is between the three places: behind our car, risen part of the way in D, straight above in R"""
+    if back.k <= 0.0 and near.k <= 0.0:
+        return eye
+    share = back.e / max(1e-6, back.e + near.e)
+    return Above(*eye.stands, 1.0 - (1.0 - back.e) * (1.0 - near.e), NEAR_ROW + (ROW - NEAR_ROW) * share, NEAR_SCALE + (SCALE - NEAR_SCALE) * share)
 
 
 def way_back(steer_deg: float, length: float = GUIDE_M, steps: int = 28):
@@ -146,7 +196,7 @@ def paint(metres):
     return np.stack([np.interp(metres, at, [c[i] for c in rgb]) for i in range(3)], axis=-1)
 
 
-def wave(metres, seen, alpha: float, front: bool = False) -> list:
+def wave(metres, seen, alpha: float, front: bool = False, room: tuple | None = None) -> list:
     """One line around our rear or our front, only where something is: the nearer that is the closer it lies to the bumper, in the colour of its step. In px:
     near the bumper the same distance takes more room than further away."""
     shown = seen > 0.0
@@ -165,7 +215,7 @@ def wave(metres, seen, alpha: float, front: bool = False) -> list:
             line = np.convolve(np.pad(line, 4, mode="edge"), np.ones(9) / 9, mode="valid")
         return line
     far, there = between(metres), between(M.smooth(seen))
-    nearest, furthest = FRONT_PX if front else (NEAR_PX, FAR_PX)
+    nearest, furthest = room or (FRONT_PX if front else (NEAR_PX, FAR_PX))
     px = nearest + (furthest - nearest) * np.clip(far / FAR_M, 0.0, 1.0) ** POWER
     turn = np.radians(np.interp(at, (at[0], at[-1]), (172.0, 8.0)))
     # from a flat curve just behind the bumper to a round one that also goes round the corners
@@ -185,6 +235,12 @@ def wave(metres, seen, alpha: float, front: bool = False) -> list:
         colors[..., 3] = 255.0 * alpha * strength[:, None] * np.array(shares)[None]
         return np.stack([points + across * v for v in offs], axis=1), colors
     return [band((0.0, 10.0, 24.0, 44.0), (0.42, 0.22, 0.07, 0.0)), band((-4.2, -3.0, 3.0, 4.2), (0.0, 1.0, 1.0, 0.0))]
+
+
+def before(eye, near: Near) -> list:
+    """v60: the line before our car, on the road: the one from above, seen from where the camera is"""
+    lines = wave(near.metres, near.seen, float(M.smooth(near.k / 0.5)), True, NEAR_LINE_PX)
+    return [(eye.project((points[..., 0] - M.CENTER_X) / SCALE, M.REAR_M - (points[..., 1] - ROW) / SCALE), colors) for points, colors in lines]
 
 
 def ground(eye, anim: Anim, left: bool, right: bool) -> list:
