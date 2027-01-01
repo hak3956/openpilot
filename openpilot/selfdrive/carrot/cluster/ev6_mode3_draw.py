@@ -486,6 +486,7 @@ class Screen:
                 if fine is not None:
                     fine.show()
                 self.road_map(now)
+                second_row("show", self)                # v58: below the lights at the sides
                 self.washes(now)
                 self.speed(state, metric)
                 self.sign(state, metric)
@@ -686,12 +687,12 @@ class Screen:
             rl.end_mode_3d()
 
     # --- map ---------------------------------------------------------------------------------------------------------------------
-    def road_map(self, now: float) -> None:
+    def road_map(self, now: float, low: float | None = None) -> None:
         """At the right, below the next turn; fades out where it was when nobody knows any more where the car is."""
         if now < self.map_retry:
             return
         try:
-            self.draw_map(now)
+            self.draw_map(now, float(M.smooth(self.anim.turn_a)) if low is None else low)
         except Exception:                               # the rest of the screen does without it
             if os.environ.get("EV6_MODE3_STRICT"):
                 raise
@@ -699,14 +700,18 @@ class Screen:
             print("EV6 mode 3: the map failed, none for a while:", flush=True)
             traceback.print_exc()
 
-    def draw_map(self, now: float) -> None:
+    def draw_map(self, now: float, low: float) -> None:
+        """low: 1 below the next turn, 0 as high as the screen"""
         view = self.map.view(now)
         dt, self.map_t = 0.0 if self.map_t is None else min(0.3, max(0.0, now - self.map_t)), now
         self.map_a = M.approach(self.map_a, float(view is not None), dt, 0.5)
         self.map_view = view or self.map_view
         if self.map_view is None or self.map_a <= 0.0:
             return
-        alpha, low = float(M.smooth(self.map_a)), float(M.smooth(self.anim.turn_a))
+        import cluster_renderer as cr
+        alpha = float(M.smooth(self.map_a)) * (1.0 - getattr(getattr(cr, "EV6_CABIN", None), "covers", 0.0))        # v58
+        if alpha <= 0.0:
+            return
         roads = MAP.road_triangles(self.map_view, self.map.roads, alpha, low)
         parts = [] if roads is None else [roads]
         parts += [M.grid_triangles(grid) for grid in MAP.route_grids(self.map_view, self.map.route, alpha, low)]
@@ -920,8 +925,8 @@ class Screen:
         self.text(text, cx, cy + 30.0 * k, size, M.INK, align=0.5)
 
     # --- right ------------------------------------------------------------------------------------------------------------------------
-    def status(self, state, extras: M.Extras) -> None:
-        """From the right: the clock (v36: whatever "ShowDateTime" says), the temperature outside, the battery."""
+    def status(self, state, extras: M.Extras, weather: dict | None = None) -> None:
+        """From the right: the clock (v36: whatever "ShowDateTime" says), the temperature outside, the battery. weather: in P, with all of it"""
         x, cy = M.TURN_RIGHT, 47.0
         parts = 0
 
@@ -935,7 +940,10 @@ class Screen:
         if clock:
             x -= self.text(clock, x, cy, 38.0, weight="regular", align=1.0)
             parts += 1
-        if extras.outside_c is not None:
+        if weather:
+            x = self.weather(weather, divide(x), cy, divide)
+            parts += 1
+        elif extras.outside_c is not None:
             x = divide(x)
             x -= self.text(f"{extras.outside_c:.0f}°", x, cy, 38.0, weight="regular", align=1.0) + 14.0
             self.box(x - 4.0, cy - 14.0, 8.0, 21.0, 4.0, M.MUTED)
@@ -964,6 +972,23 @@ class Screen:
                 rgb = M.DANGER if percent >= 97.0 else M.AMBER if percent >= 90.0 else M.WHITE
                 end -= self.text(f"{percent:.0f}%", end, cy + 16.0, 20.0, rgb, weight="regular", align=1.0) + 5.0
                 end -= self.text(name, end, cy + 16.0, 18.0, M.MUTED, weight="regular", align=1.0) + 14.0
+
+    def weather(self, told: dict, x, cy, divide) -> float:
+        """v58, in P: what it is like, how cold it gets and how warm, the dust in the air; ends at x, and where it starts"""
+        import cluster_renderer as cr
+        pale, ko = (200, 206, 214), self.r.language == "ko"
+        if told.get("dust") is not None and ko:
+            label, rgb = cr.EV6_DUST_GRADES[told["dust"]]
+            x -= self.text(f"미세먼지 {label}", x, cy + 1.0, 24.0, pale, weight="regular", align=1.0) + 14.0
+            self.disc(x, cy + 1.0, 6.0, rgb)
+            x = divide(x - 6.0)
+        if told.get("max") is not None and told.get("min") is not None:
+            x -= self.text(f"{told['min']:.0f}~{told['max']:.0f}°", x, cy + 1.0, 24.0, M.MUTED, weight="regular", align=1.0) + 12.0
+        if ko:
+            x -= self.text(told["label"], x, cy + 1.0, 24.0, pale, weight="regular", align=1.0) + 12.0
+        x -= self.text(f"{told['temp']:.0f}°", x, cy, 38.0, weight="regular", align=1.0) + 32.0
+        self.r._ev6_draw_weather_icon(told["kind"], x, cy, 42.0, True)
+        return x - 24.0
 
     def turn_icon(self, name: str, cx, cy, size, rgb=M.WHITE) -> None:
         lines = {"left": ((0.24, 0.46), (0.24, -0.12), (-0.46, -0.12)), "slight_left": ((0.14, 0.48), (0.14, 0.04), (-0.32, -0.42)),
@@ -1044,6 +1069,88 @@ class Screen:
         for t, size, rgb, gap in runs:
             at += self.text(t, at, y + h * 0.5, size, rgb) + gap
 
+    # --- in P (v58) ---------------------------------------------------------------------------------------------------------------------
+    def compose_parked(self, state, extras: M.Extras, now: float) -> None:
+        """As in D: the trip where the speed is, the car's photo in the middle, the map or the camera at the right."""
+        import cluster_renderer as cr
+        rl.begin_texture_mode(self.target)
+        try:
+            rl.clear_background(color(M.BG))
+            rl.rl_push_matrix()
+            rl.rl_scalef(SCALE, SCALE, 1.0)
+            try:
+                self.road_map(now, 0.0)
+                second_row("show", self)
+                self.gear()
+                self.drive(getattr(state, "trip_report", None), bool(self.r.is_metric))
+                self.photo(state)
+                self.tyres(getattr(state, "tpms", None))
+                self.status(state, extras, cr.EV6_WEATHER.snapshot())
+            finally:
+                rl.rl_pop_matrix()
+        finally:
+            rl.end_texture_mode()
+
+    def gear(self) -> None:
+        import cluster_renderer as cr
+        now, ko = time.localtime(), self.r.language == "ko"
+        x = M.LEFT_X + self.text("P", M.LEFT_X, 47.0, 50.0, M.ACCENT) + 14.0
+        self.text("주차" if ko else "Park", x, 49.0, 26.0, M.MUTED, weight="regular")
+        day = f"{now.tm_mon}월 {now.tm_mday}일 {cr.EV6_PARK_WEEKDAYS_KO[now.tm_wday]}요일" if ko else time.strftime("%a, %b %d", now)
+        self.text(day, M.LEFT_X + M.LEFT_W, 49.0, 26.0, M.MUTED, weight="regular", align=1.0)
+
+    def drive(self, trip, metric: bool) -> None:
+        """This drive: how far, as large as the speed is in D"""
+        import cluster_renderer as cr
+        ko, left, right = self.r.language == "ko", M.LEFT_X, M.LEFT_X + M.LEFT_W
+        label = lambda text, x, cy, align=0.0: self.text(text, x, cy, 22.0, M.MUTED, weight="regular", align=align)  # noqa: E731
+        self.text("이번 주행" if ko else "This trip", M.LEFT_CX, 104.0, 24.0, M.MUTED, weight="regular", align=0.5)
+        far, _, unit = cr.format_trip_distance(trip.distance_m, metric).partition(" ") if trip else ("--", "", "")
+        gap = self.width(unit, 36.0, "regular") + 8.0 if unit else 0.0
+        size = min(124.0, 124.0 * (M.LEFT_W - gap) / self.width(far, 124.0, "regular"))
+        x = M.LEFT_CX - (self.width(far, size, "regular") + gap) * 0.5
+        self.text(unit, x + self.text(far, x, 178.0, size, weight="regular") + 8.0, 178.0 + size * 0.24, 36.0, M.MUTED, weight="regular")
+        self.text(self.r._ev6_park_duration_text(trip.duration_s, ko) if trip else "--", left, 274.0, 40.0)
+        end = right - (self.text(cr.speed_unit(metric), right, 278.0, 24.0, M.MUTED, weight="regular", align=1.0) + 6.0 if trip else 0.0)
+        self.text(f"{cr.display_speed(trip.average_speed_kph, metric):.1f}" if trip else "--", end, 274.0, 40.0, align=1.0)
+        label("시간" if ko else "Time", left, 309.0)
+        label("평균" if ko else "Average", right, 309.0, 1.0)
+        share = max(0.0, min(100.0, trip.auto_ratio_percent)) if trip else 0.0
+        self.box(left, 338.0, M.LEFT_W, 8.0, 4.0, M.TRACK)
+        if share > 0.0:
+            self.box(left, 338.0, max(8.0, M.LEFT_W * share / 100.0), 8.0, 4.0, M.ACCENT)
+        self.text("자동주행" if ko else "Automatic", left, 372.0, 24.0, M.MUTED, weight="regular")
+        self.text(f"{share:.0f}%" if trip else "--", right, 372.0, 30.0, weight="regular", align=1.0)
+        if trip:
+            told = getattr(self.r, "_ev6_trip", None)
+            label(told.text(metric) if ko and told is not None else "", left, 408.0)
+            label((f"급가속 {trip.hard_accel_count} · 급감속 {trip.hard_brake_count} · 급코너 {trip.hard_corner_count}" if ko else
+                   f"Hard accel {trip.hard_accel_count} · brake {trip.hard_brake_count} · corner {trip.hard_corner_count}"), left, 438.0)
+
+    def photo(self, state) -> None:
+        import cluster_renderer as cr
+        bottom = 418.0
+        for i in range(14):                                # the floor's light below it
+            k = 1.0 - i * 0.055
+            rl.draw_ellipse(int(M.CENTER_X), int(bottom - 26.0), int(350 * k), int(34 * k), color((120, 140, 170), 0.016))
+        picture = self.r._park_model_texture
+        if cr.ego_model_name(state.car_fingerprint) == "ev6":
+            picture = self.r._ev6_park_car_texture(True) or picture
+        if picture is not None:
+            k = min(610.0 / max(1, picture.width), 310.0 / max(1, picture.height))
+            w, h = picture.width * k, picture.height * k
+            rl.draw_texture_pro(picture, rl.Rectangle(0, 0, picture.width, picture.height), rl.Rectangle(M.CENTER_X - w * 0.5, bottom - h, w, h),
+                                vec(0, 0), 0.0, rl.WHITE)
+
+    def tyres(self, told) -> None:
+        import cluster_renderer as cr
+        cx, cy = 548.0, 236.0
+        self.r._ev6_draw_top_view_car(cx, cy, True, {**cr.EV6_PARK_COLORS_DARK, "card": (30, 35, 44), "line": (62, 69, 80)})
+        for name, dx, dy in (("fl", -60.0, -34.0), ("fr", 60.0, -34.0), ("rl", -60.0, 34.0), ("rr", 60.0, 34.0)):
+            value = getattr(told, name, None)
+            self.text("--" if value is None or value <= 0 else f"{value:.0f}", cx + dx, cy + dy, 30.0, weight="regular", align=0.5)
+        self.text("공기압 psi" if self.r.language == "ko" else "Tyres psi", cx, cy + 84.0, 20.0, M.MUTED, weight="regular", align=0.5)
+
     # --- alert --------------------------------------------------------------------------------------------------------------------------
     def alert(self, state) -> bool:
         """The calm ones, below our car. Critical and full-screen ones keep the normal screen's (see draw())."""
@@ -1079,6 +1186,12 @@ def wanted(renderer, state) -> bool:
             and not renderer._ev6_reverse_screen_active(state))
 
 
+def parked_here(renderer, state) -> bool:
+    """v58: P looks like mode 3 as well, when that is the one that is wanted."""
+    from cluster_config import CLUSTER_SCREEN_MODE_EV6_MODE3
+    return getattr(renderer, "screen_mode", 0) == CLUSTER_SCREEN_MODE_EV6_MODE3 and renderer._ev6_park_screen_active(state)
+
+
 def extras_here(renderer=None) -> M.Extras:
     """Read where the car's bus and the internet are; on a Jetson, sent there by the comma (v30, jetson/ev6_jetson_hud.py)."""
     import cluster_renderer as cr
@@ -1098,6 +1211,7 @@ def prepare(renderer, state) -> bool:
     import cluster_renderer as cr
 
     trip(renderer, state)
+    second_row("look", renderer, state, parked_here(renderer, state), wanted(renderer, state))
     ready = compose(renderer, state)
     if getattr(cr, "EV6_WEB", None) is not None:          # v41, only on a Jetson: the page in a browser
         import ev6_web
@@ -1112,13 +1226,32 @@ def prepare(renderer, state) -> bool:
     return ready
 
 
+def second_row(what: str, *about) -> None:
+    """v58, only on a Jetson: its camera there (ev6_cabin.py). What goes wrong with it costs nothing else."""
+    import cluster_renderer as cr
+    cabin = getattr(cr, "EV6_CABIN", None)
+    if cabin is None:
+        return
+    try:
+        getattr(cabin, what)(*about)
+    except Exception as exc:
+        if os.environ.get("EV6_MODE3_STRICT"):
+            raise
+        print(f"EV6 cabin: switched off, {exc!r}", flush=True)
+        cabin.on, cr.EV6_CABIN = False, None
+
+
 def trip(renderer, state) -> None:
-    """v53: counts for the screen in P, and has it drawn there below "자동주행", in Korean"""
+    """v53: counts for the screen in P, and has it drawn there below "자동주행", in Korean. v58: with mode 3 that screen is ours"""
     if getattr(renderer, "_ev6_trip", None) is None:
         renderer._ev6_trip = M.Trip()
         plain = getattr(renderer, "_ev6_draw_park_screen", None)
         if plain is not None:
             def parked(state) -> None:
+                if getattr(renderer, "_ev6_park_ready", False):
+                    renderer._ev6_mode3.show()
+                    renderer.host_badge_drawn = True       # the Jetson's temperature is in our line
+                    return
                 plain(state)
                 words = renderer._ev6_trip.text(renderer.is_metric) if renderer.language == "ko" else ""
                 if words:
@@ -1137,18 +1270,20 @@ def trip(renderer, state) -> None:
 
 
 def compose(renderer, state) -> bool:
-    renderer._ev6_mode3_ready = False
-    now = time.monotonic()
+    renderer._ev6_mode3_ready = renderer._ev6_park_ready = False
+    now, parked = time.monotonic(), parked_here(renderer, state)
     if not wanted(renderer, state):
         import cluster_renderer as cr
         web = getattr(cr, "EV6_WEB", None)
         if getattr(renderer, "_ev6_mode3", None) is not None and not (web is not None and web.watched):
-            renderer._ev6_mode3.map.rest(now)
+            if not parked:
+                renderer._ev6_mode3.map.rest(now)
             if getattr(cr, "EV6_OTHERS", None) is not None:      # v32
                 cr.EV6_OTHERS.rest()
             if getattr(cr, "EV6_ROADS", None) is not None:       # v44
                 cr.EV6_ROADS.rest()
-        return False
+        if not parked:
+            return False
     if now < getattr(renderer, "_ev6_mode3_retry", -math.inf):
         return False
     try:
@@ -1156,8 +1291,12 @@ def compose(renderer, state) -> bool:
         screen = getattr(renderer, "_ev6_mode3", None)
         if screen is None:
             screen = renderer._ev6_mode3 = Screen(renderer)
-        screen.compose(state, renderer._turn_signal_lights(state), extras_here(renderer), now)
-        renderer._ev6_mode3_ready = True
+        if parked:
+            screen.compose_parked(state, extras_here(renderer), now)
+            renderer._ev6_park_ready = True
+        else:
+            screen.compose(state, renderer._turn_signal_lights(state), extras_here(renderer), now)
+            renderer._ev6_mode3_ready = True
     except Exception:
         if os.environ.get("EV6_MODE3_STRICT"):         # the smoke test wants to know
             raise
@@ -1194,6 +1333,7 @@ def draw(renderer, state) -> bool:
 
 
 def close(renderer) -> None:
+    second_row("close")
     screen, renderer._ev6_mode3, renderer._ev6_mode3_ready = getattr(renderer, "_ev6_mode3", None), None, False
     if screen is not None:
         screen.close()

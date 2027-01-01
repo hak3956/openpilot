@@ -13,6 +13,9 @@ usage: python3 ev6_jetson.py key       this comma's public key, as the setup.jso
                              road on | road off          with those: all lanes, arrows and more as painted (v44); on unless switched off
                              web on | web off | web new   the road in 3D in a browser of a phone or tablet in the same Wi-Fi (v41);
                                                          new: another PIN, whoever was let in must enter it again
+                             cabin on | stop | park | off  a USB camera on the second row (v58), on the HUD where the map is: on: always,
+                                                         stop: in P and while the car stands, park: in P only; with `web on` also in a browser
+                             cabin turn                  the camera hangs upside down: turned by 180 degrees, and back
                              log [address]               v47: what happened, on both, in one file of /data/ev6_jetson/logs
                              status [address] | on | off | remove [address] | forget (after the card was written again)
 """
@@ -37,6 +40,7 @@ HOME = Path(os.environ.get("EV6_JETSON_HOME", "/data/ev6_jetson"))
 ON, KEY, KNOWN, LAST = HOME / "on", HOME / "id_ed25519", HOME / "known_hosts", HOME / "last.json"
 LOGS, LOGS_KEPT = HOME / "logs", 10            # v47
 WEB, WEB_PORT = HOME / "web.json", 8088       # v41: {"pin": ..., "key": ...}
+CABIN = HOME / "cabin.json"                   # v58: {"mode": "on", "stop", "park" or null, "turn": 0 or 180}
 RESTARTED = HOME / "restarted"                # v40: for what the HUD was started anew last
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
 SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
@@ -111,6 +115,45 @@ def web_text(address: str | None) -> str:
   return f"웹 3D 화면: 켜짐, 주소 http://ev6.local:{WEB_PORT} , PIN {access[0]}\n  이름으로 안 열리면 http://{address or '젯슨주소'}:{WEB_PORT}"
 
 
+CABIN_SHOWS = {"on": "주행 중에도", "stop": "P 와 정차 중에만", "park": "P 에서만"}
+
+
+def cabin_set_up() -> dict:
+  try:
+    value = json.loads(CABIN.read_text())
+    return {"mode": value["mode"] if value["mode"] in CABIN_SHOWS else None, "turn": 180 if value["turn"] == 180 else 0}
+  except (OSError, ValueError, KeyError, TypeError):
+    return {"mode": None, "turn": 0}
+
+
+def cabin_wanted() -> list | None:
+  """What the Jetson is told; None: nobody may look."""
+  value = cabin_set_up()
+  return [value["mode"], value["turn"]] if value["mode"] else None
+
+
+def cabin_change(**what) -> dict:
+  HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+  value = {**cabin_set_up(), **what}
+  temporary = CABIN.with_suffix(".new")
+  temporary.write_text(json.dumps(value))
+  os.replace(temporary, CABIN)
+  return value
+
+
+CABIN_SAYS = {"none": "카메라를 찾지 못함", "waits": "카메라를 켜는 중", "hot": "젯슨이 뜨거워 쉬는 중"}
+
+
+def cabin_text(state: dict) -> str:
+  value, seen = cabin_set_up(), state.get("cabin") or {}
+  if value["mode"] is None:
+    return "2열 카메라: 꺼짐"
+  size = "×".join(map(str, seen.get("size", ())))
+  return ("2열 카메라: 켜짐 (HUD 에는 " + CABIN_SHOWS[value["mode"]] + (", 180도 돌림" if value["turn"] else "") + "), " +
+          ("아직 켜 본 적 없음" if "looks" not in seen else f"마지막에 잘 나옴 ({seen.get('camera')} {size})" if seen["looks"] == "yes" else
+           CABIN_SAYS.get(seen["looks"], str(seen["looks"])) + (f" ({seen['fault']})" if seen.get("fault") else "")))
+
+
 # --- sent along with the display snapshot -------------------------------------------------------------------------------------
 class Sender:
   def __init__(self, messaging, position, soc) -> None:
@@ -122,7 +165,7 @@ class Sender:
     if now >= self.look_at:
       self.look_at = now + 2.0
       self.flags = {"map": not MAP_OFF.exists(), "weather": not WEATHER_OFF.exists(), "battery": not BATTERY_OFF.exists(), "cars": CARS_ON.exists(), "road": not ROAD_OFF.exists(),
-                    "web": web_access()}
+                    "web": web_access(), "cabin": cabin_wanted()}
     self.sm.update(0)
     p = self.position(self.sm)
     at = time.localtime()                 # v36: the Jetson has neither a clock nor the time zone; seconds of the day
@@ -131,7 +174,7 @@ class Sender:
     return {"battery": self.soc.get()[0] if self.flags["battery"] else None, "position": place,
             "clock": clock, "date": time.strftime("%Y-%m-%d", at) if clock is not None else None, "map": self.flags["map"], "weather": self.flags["weather"], "cars": self.flags.get("cars", False),
             "road": self.flags.get("road", True),
-            "web": self.flags.get("web")}
+            "web": self.flags.get("web"), "cabin": self.flags.get("cabin")}
 
 
 _sender: Sender | None = None
@@ -419,6 +462,7 @@ def describe(state: dict) -> str:
                  f"중단됨 ({road['off']})" if "off" in road else f"대기 중 ({WAITS.get(road['waits'], road['waits'])})" if "waits" in road else "아직 시작 전") + ended(road))
   else:
     lines.append("차종 표시: 꺼짐 (도로 전체 표시도 함께 꺼집니다)")
+  lines.append(cabin_text(state))
   return "\n".join(lines)
 
 
@@ -477,6 +521,16 @@ def run(arguments: list[str]) -> int:
       print(web_text(address))
       print("같은 와이파이의 핸드폰·패드·노트북 브라우저에서 위 주소를 열고 PIN 을 입력하세요." +
             ("" if address else " 젯슨을 아직 못 찾았습니다. 주소는 젯슨이 켜진 뒤 status 로 볼 수 있습니다."))
+  elif action == "cabin" and given in (*CABIN_SHOWS, "off", "turn"):
+    value = cabin_change(turn=180 - cabin_set_up()["turn"]) if given == "turn" else cabin_change(mode=None if given == "off" else given)
+    if given == "off":
+      print("2열 카메라를 껐습니다. 몇 초 뒤에 멈춥니다.")
+    elif given == "turn":
+      print("2열 카메라 화면을 " + ("180도 돌렸습니다." if value["turn"] else "원래 방향으로 되돌렸습니다.") +
+            ("" if value["mode"] else " 카메라는 아직 꺼져 있습니다 (켜려면 cabin on)."))
+    else:
+      print(f"2열 카메라를 켰습니다. HUD 의 지도 자리에 {CABIN_SHOWS[given]} 나오고, 영상은 저장하지 않습니다.")
+      print("핸드폰에서는 웹 화면의 `2열 카메라` 버튼으로 봅니다." + ("" if web_access() else " 웹 화면이 꺼져 있습니다. 쓰려면 web on 을 실행하세요."))
   elif action == "forget":
     KNOWN.unlink(missing_ok=True)
     print("다음 연결 때 젯슨을 새로 기억합니다.")
