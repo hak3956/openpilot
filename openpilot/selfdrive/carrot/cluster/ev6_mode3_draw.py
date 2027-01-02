@@ -267,6 +267,7 @@ class Screen:
         self.fonts: dict = {}
         self.ground, self.map_ground = Ground(), Ground(MAX_MAP_VERTICES)
         self.map, self.map_view, self.map_a, self.map_t = MAP.Feed(), None, 0.0, None
+        self.map_quiet = MAP.Quiet()                 # v64
         self.map_retry = -math.inf
         # not CLAY_ON.exists(): a Jetson has a /data that is closed to the HUD, and that raises (v33)
         self.clay = clay_model() if os.path.exists(CLAY_ON) or not renderer._other_vehicle_models else None
@@ -810,9 +811,11 @@ class Screen:
         alpha = float(M.smooth(self.map_a)) * (1.0 - getattr(getattr(cr, "EV6_CABIN", None), "covers", 0.0))        # v58
         if alpha <= 0.0:
             return
-        roads = MAP.road_triangles(self.map_view, self.map.roads, alpha, low)
+        route = MAP.route_grids(self.map_view, self.map.route, alpha, low)
+        quiet = self.map_quiet.update(dt, bool(route))
+        roads = MAP.road_triangles(self.map_view, self.map.roads, alpha, low, float(M.smooth(quiet)))
         parts = [] if roads is None else [roads]
-        parts += [M.grid_triangles(grid) for grid in MAP.route_grids(self.map_view, self.map.route, alpha, low)]
+        parts += [M.grid_triangles(grid) for grid in route]
         self.map_ground.triangles(parts)
         cx, cy = MAP.CX, MAP.CY
         self.polygon([(cx, cy - 20.0), (cx + 20.0, cy + 16.0), (cx, cy + 8.0)], M.WHITE, alpha)

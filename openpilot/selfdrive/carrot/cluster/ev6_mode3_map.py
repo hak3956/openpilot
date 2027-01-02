@@ -25,7 +25,7 @@ import time
 import urllib.request
 import zlib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +52,9 @@ ROADS = {"trunk": (8.0, 140), "primary": (7.0, 135), "secondary": (6.0, 120), "t
          "residential": (2.6, 62), "unclassified": (2.6, 62), "living_street": (2.2, 50)}
 HIGHWAY = (9.0, 150)
 TUNNEL = 0.45
+# v64: with a route the larger roads are only this bright, so that it stands out; the alleys are as always
+ALLEYS, DIM = ("residential", "unclassified", "living_street"), 0.7
+LANES_PX = (2.4, 1.15, 10.0)     # how wide a road is when the number of its lanes is known: so much, for each lane, at most
 
 
 def metres_per_tile(latitude: float) -> float:
@@ -66,6 +69,7 @@ class Roads:
     widths: np.ndarray
     lights: np.ndarray       # 0..1
     first: np.ndarray
+    alleys: np.ndarray       # whether it is of a small road (v64)
 
     @staticmethod
     def join(parts: list[Roads]) -> Roads:
@@ -76,16 +80,17 @@ class Roads:
         first = np.concatenate([part.first + start for part, start in zip(parts, starts, strict=True)])
         widths = np.concatenate([part.widths for part in parts])
         return Roads(np.concatenate([part.places for part in parts]), np.concatenate([part.normals for part in parts]), widths,
-                     np.concatenate([part.lights for part in parts]), first[np.argsort(widths[first], kind="stable")])
+                     np.concatenate([part.lights for part in parts]), first[np.argsort(widths[first], kind="stable")],
+                     np.concatenate([part.alleys for part in parts]))
 
 
-NO_ROADS = Roads(np.empty((0, 2)), np.empty((0, 2)), np.empty(0), np.empty(0), np.empty(0, int))
+NO_ROADS = Roads(np.empty((0, 2)), np.empty((0, 2)), np.empty(0), np.empty(0), np.empty(0, int), np.empty(0, bool))
 
 
-def tile_roads(place: tuple[int, int], roads) -> Roads:
-    """roads: vector_tile.decode_roads' of that tile."""
+def tile_roads(place: tuple[int, int], roads, lanes=None) -> Roads:
+    """roads: vector_tile.decode_roads' of that tile. lanes: takes a place on a road and its direction there, gives how many lanes it has (v64)"""
     step = STEP_M / (EARTH_M * 0.8 / TILES)
-    places, normals, widths, lights, first, count = [], [], [], [], [], 0
+    places, normals, widths, lights, first, alleys, count = [], [], [], [], [], [], 0
     for road in roads:
         style = HIGHWAY if road.kind == "highway" else ROADS.get(road.detail.removesuffix("_link"))
         if style is None:
@@ -96,6 +101,11 @@ def tile_roads(place: tuple[int, int], roads) -> Roads:
             continue
         keep = np.concatenate([[True], np.diff(along) > 1e-9])
         points, along = points[keep], along[keep]
+        alley, wide = road.kind != "highway" and road.detail.removesuffix("_link") in ALLEYS, style[0]
+        if lanes is not None and not alley and not road.detail.endswith("_link") and len(points) > 1:      # a ramp has those of the road beside it
+            k = min(int(np.searchsorted(along, along[-1] / 2, "right")), len(points) - 1)
+            number = lanes((points[k - 1] + points[k]) / 2, points[k] - points[k - 1])
+            wide = min(LANES_PX[0] + LANES_PX[1] * number, LANES_PX[2]) if number else wide
         at = np.union1d(along, np.arange(0.0, along[-1], step))
         points = np.stack([np.interp(at, along, points[:, 0]), np.interp(at, along, points[:, 1])], axis=1)
         way = np.gradient(points, axis=0)
@@ -103,13 +113,15 @@ def tile_roads(place: tuple[int, int], roads) -> Roads:
         n = len(points)
         places.append(points)
         normals.append(np.stack([-way[:, 1], way[:, 0]], axis=1))
-        widths.append(np.full(n, style[0]))
+        widths.append(np.full(n, wide))
+        alleys.append(np.full(n, alley))
         lights.append(np.full(n, style[1] / 255.0 * (TUNNEL if road.tunnel else 1.0)))
         first.append(np.arange(count, count + n - 1))
         count += n
     if not places:
         return NO_ROADS
-    return Roads(np.concatenate(places), np.concatenate(normals), np.concatenate(widths), np.concatenate(lights), np.concatenate(first))
+    return Roads(np.concatenate(places), np.concatenate(normals), np.concatenate(widths), np.concatenate(lights), np.concatenate(first),
+                 np.concatenate(alleys))
 
 
 @dataclass(frozen=True)
@@ -249,7 +261,7 @@ def part_of(roads: Roads, first: np.ndarray) -> Roads:
     used = np.flatnonzero(used)
     place = np.empty(len(roads.places), int)
     place[used] = np.arange(len(used))
-    return Roads(roads.places[used], roads.normals[used], roads.widths[used], roads.lights[used], place[first])
+    return Roads(roads.places[used], roads.normals[used], roads.widths[used], roads.lights[used], place[first], roads.alleys[used])
 
 
 def _way(heading: float) -> np.ndarray:
@@ -345,8 +357,26 @@ class View:
     flat = CarOnMap.flat
 
 
-def road_triangles(car, roads: Roads, alpha: float, low: float = 1.0) -> tuple[np.ndarray, np.ndarray] | None:
+class Quiet:
+    """v64: how quiet the map is, 0 to 1: with a route its larger roads are dim. A route that is made anew changes nothing."""
+    SURE_S, HOLD_S, FADE_S = 0.5, 5.0, 0.8
+
+    def __init__(self) -> None:
+        self.k, self.wanted, self.other = 0.0, False, 0.0
+
+    def update(self, dt: float, route: bool) -> float:
+        self.other = 0.0 if route == self.wanted else self.other + dt
+        if self.other >= (self.SURE_S if route else self.HOLD_S):
+            self.wanted, self.other = route, 0.0
+        step = dt / self.FADE_S
+        self.k = min(1.0, self.k + step) if self.wanted else max(0.0, self.k - step)
+        return self.k
+
+
+def road_triangles(car, roads: Roads, alpha: float, low: float = 1.0, quiet: float = 0.0) -> tuple[np.ndarray, np.ndarray] | None:
     """The corners of all triangles and their colours."""
+    if quiet > 0.0:
+        roads = replace(roads, lights=roads.lights * np.where(roads.alleys, 1.0, 1.0 - (1.0 - DIM) * quiet))
     if not len(roads.first):
         return None
     ahead, right = car.flat(roads.places)
@@ -608,7 +638,21 @@ class Reader:
             roads = Roads.join(list(self.tiles.values()))
             near = (np.abs(roads.places - self.car.place) < self.REACH_M * reach).all(axis=1)
             part = part_of(roads, roads.first[near[roads.first] | near[roads.first + 1]]) if len(roads.first) else roads
-            self.tell(("roads", (part.places, part.normals, part.widths, part.lights, part.first)))
+            self.tell(("roads", (part.places, part.normals, part.widths, part.lights, part.first, part.alleys)))
+
+    def _lanes(self):
+        """v64: for tile_roads, where there is a map of lanes (v63, on a Jetson)"""
+        links, size = getattr(self.junctions, "links", None), metres_per_tile(self.car.latitude)
+        if links is None:
+            return None
+
+        def lanes(place, way) -> int:
+            try:
+                return sum(links.at(place, math.atan2(-way[1], way[0]), size, None) or (0,))
+            except Exception as exc:             # then it is as wide as roads of its kind
+                print(f"EV6 map: lanes: {exc!r}", file=sys.stderr, flush=True)
+                return 0
+        return lanes
 
     def _read(self, tile: tuple[int, int]) -> Roads:
         try:
@@ -617,7 +661,7 @@ class Reader:
                 return NO_ROADS
             unpack = zlib.decompressobj(wbits=31)
             data = unpack.decompress(self.archive.read(*found), MAX_TILE)
-            return tile_roads(tile, self.decode(data)) if unpack.eof else NO_ROADS
+            return tile_roads(tile, self.decode(data), self._lanes()) if unpack.eof else NO_ROADS
         except (ValueError, IndexError, EOFError, zlib.error, UnicodeDecodeError) as exc:
             print(f"EV6 map: tile {tile}: {exc!r}", file=sys.stderr, flush=True)
             return NO_ROADS
