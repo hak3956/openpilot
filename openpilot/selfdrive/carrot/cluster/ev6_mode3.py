@@ -880,11 +880,35 @@ def post_parts(marks) -> list:
     return out
 
 
+def side_lines(one) -> list:
+    """v63: what is painted along each road that goes off: [(its places, colour, dashed), ...] for one of them after the other. As many lanes as the map
+    has there; traffic keeps to the right. Without that only a large road's middle"""
+    out = []
+    for (side, near, far, rank), many in zip(one.roads, getattr(one, "many", None) or [None] * len(one.roads)):
+        near, far = near[-6:], far[-6:]
+        if not getattr(one, "own", False):
+            out.append([])
+        elif many is None:
+            out.append([((near + far) * 0.5, YELLOW_PAINT, False)] if rank > 1 else [])
+        else:
+            onward, back = many
+            first = onward if side > 0 else back                          # seen from us those on its near side
+            total, lines = onward + back, []
+            for k in range(1, total):
+                u = (0.5 + 3.2 * k) / (1.0 + 3.2 * total)
+                middle = k == first
+                if middle and total == 2 and rank < 2:                    # an alley has none
+                    continue
+                lines.append((near * (1.0 - u) + far * u, YELLOW_PAINT if middle else WHITE_PAINT, not middle))
+            out.append(lines)
+    return out
+
+
 def side_road_grids(eye: Eye, junctions) -> list[Grid]:
     """v41: the ground and the kerbs of the roads that go off (jetson/ev6_junctions.py)."""
     ground, kerbs = [], []
     for one in junctions:
-        for _side, near, far, rank in one.roads:
+        for (_side, near, far, _rank), painted in zip(one.roads, side_lines(one)):
             if max(near[:, 0].max(), far[:, 0].max()) < eye.near + 1.0:
                 continue
             gone = np.concatenate([np.ones(len(near) - 5), np.linspace(1.0, 0.0, 6)[1:]]) * one.shade
@@ -894,8 +918,14 @@ def side_road_grids(eye: Eye, junctions) -> list[Grid]:
             points = eye.project(flat[..., 1], ahead)
             ground.append((points, rgba(ROAD, ROAD_ALPHA * gone[:, None] * far_fade(ahead) * side_fade(points[..., 0]))))
             lines = [(near, gone, 0.09, EDGE, 0.5), (far, gone, 0.09, EDGE, 0.5)]
-            if rank > 1 and getattr(one, "own", False):              # v62: a road of that kind has a yellow line in its middle
-                lines.append(((near[-6:] + far[-6:]) * 0.5, gone[-6:], 0.07, YELLOW_PAINT, 0.6))
+            for line, paint, dashed in painted:                      # v62, v63
+                if not dashed:
+                    lines.append((line, gone[-6:], 0.07, paint, 0.6))
+                    continue
+                at = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(line, axis=0).T))])
+                for start in np.arange(1.0, at[-1] - 3.0, 8.0):
+                    s = np.array([start, start + 1.5, start + 3.0])
+                    lines.append((np.stack([np.interp(s, at, line[:, 0]), np.interp(s, at, line[:, 1])], 1), np.interp(s, at, gone[-6:]), 0.07, paint, 0.6))
             for line, seen, half, paint, alpha in lines:
                 keep = line[:, 0] > eye.near
                 if keep.sum() < 2:

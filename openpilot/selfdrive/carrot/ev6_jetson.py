@@ -43,7 +43,8 @@ WEB, WEB_PORT = HOME / "web.json", 8088       # v41: {"pin": ..., "key": ...}
 CABIN = HOME / "cabin.json"                   # v58: {"mode": "on", "stop", "park" or null, "turn": 0 or 180}
 RESTARTED = HOME / "restarted"                # v40: for what the HUD was started anew last
 PACKAGE = Path(__file__).resolve().with_name("ev6_jetson.tar.gz")
-SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles")}
+SEND = {"park_car.png": Path("/data/ev6_park_car.png"), "kr-roads.pmtiles": Path("/data/navigation/kr-roads.pmtiles"),
+        "ev6_lanes.bin": Path(__file__).resolve().with_name("ev6_lanes.bin")}      # v63
 CARS_ON = HOME / "cars"                       # v32
 ROAD_OFF = HOME / "road-off"                  # v44
 CARS_NAMES = ("yolox_tiny.1.trt10.3.0.engine", "yolox_tiny.2.trt10.3.0.engine")
@@ -479,7 +480,8 @@ def describe(state: dict) -> str:
   if runs_another(state):
     lines.append("새 버전은 저장됐고, 아직 이전 화면이 돌고 있습니다. P 에 두면 곧 바뀝니다 (바로 하려면 install --now).")
   files = state.get("files", {})
-  lines.append(f"주차 사진: {'있음' if 'park_car.png' in files else '없음'}, 지도: {'있음' if 'kr-roads.pmtiles' in files else '없음'}")
+  lines.append(f"주차 사진: {'있음' if 'park_car.png' in files else '없음'}, 지도: {'있음' if 'kr-roads.pmtiles' in files else '없음'}, "
+               f"차로 수 지도: {'있음' if 'ev6_lanes.bin' in files else '없음'}")
   if CARS_ON.exists():
     there, cars = all(name in files for name in CARS_NAMES), state.get("cars") or {}
     lines.append("차종 표시: 켜짐, " + ("젯슨에 아직 파일이 없습니다" if not there else f"중단됨 ({cars['off']})" if "off" in cars else

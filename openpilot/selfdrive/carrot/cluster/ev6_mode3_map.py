@@ -658,8 +658,9 @@ def read_forever() -> None:
 
     reader = Reader(PMTiles(FileSource(MAP_FILE)), decode_roads, navigation_position, tell)
     if remote:
-        from ev6_junctions import Junctions
+        from ev6_junctions import Junctions, lanes_beside
         reader.junctions = Junctions(reader.archive, decode_roads, ZOOM)
+        reader.junctions.links = lanes_beside(MAP_FILE)      # v63
     while True:
         started = time.monotonic()
         sm.update(0)
