@@ -884,7 +884,7 @@ def side_road_grids(eye: Eye, junctions) -> list[Grid]:
     """v41: the ground and the kerbs of the roads that go off (jetson/ev6_junctions.py)."""
     ground, kerbs = [], []
     for one in junctions:
-        for _side, near, far, _rank in one.roads:
+        for _side, near, far, rank in one.roads:
             if max(near[:, 0].max(), far[:, 0].max()) < eye.near + 1.0:
                 continue
             gone = np.concatenate([np.ones(len(near) - 5), np.linspace(1.0, 0.0, 6)[1:]]) * one.shade
@@ -893,20 +893,23 @@ def side_road_grids(eye: Eye, junctions) -> list[Grid]:
             ahead = np.maximum(flat[..., 0], eye.near)
             points = eye.project(flat[..., 1], ahead)
             ground.append((points, rgba(ROAD, ROAD_ALPHA * gone[:, None] * far_fade(ahead) * side_fade(points[..., 0]))))
-            for line in (near, far):
+            lines = [(near, gone, 0.09, EDGE, 0.5), (far, gone, 0.09, EDGE, 0.5)]
+            if rank > 1 and getattr(one, "own", False):              # v62: a road of that kind has a yellow line in its middle
+                lines.append(((near[-6:] + far[-6:]) * 0.5, gone[-6:], 0.07, YELLOW_PAINT, 0.6))
+            for line, seen, half, paint, alpha in lines:
                 keep = line[:, 0] > eye.near
                 if keep.sum() < 2:
                     continue
-                line, seen = line[keep], gone[keep]
+                line, seen = line[keep], seen[keep]
                 step = np.gradient(line, axis=0)
                 across = np.stack([-step[:, 1], step[:, 0]], axis=1) / np.maximum(np.hypot(step[:, 0], step[:, 1]), 1e-6)[:, None]
-                sides = line[:, None] + across[:, None] * np.array([-0.09, 0.09])[:, None]
+                sides = line[:, None] + across[:, None] * np.array([-half, half])[:, None]
                 points = eye.project(sides[..., 1], np.maximum(sides[..., 0], eye.near))
                 thin = np.hypot(*(points[:, 1] - points[:, 0]).T)                 # px: thinner than one it only gets paler
                 push = np.maximum(0.0, 1.2 - thin) * 0.5
                 points[:, 0, 1] -= push
                 points[:, 1, 1] += push
-                kerbs.append((points, rgba(EDGE, 0.5 * seen[:, None] * np.minimum(1.0, np.maximum(thin, 0.3))[:, None] * far_fade(line[:, :1]) *
+                kerbs.append((points, rgba(paint, alpha * seen[:, None] * np.minimum(1.0, np.maximum(thin, 0.3))[:, None] * far_fade(line[:, :1]) *
                                            side_fade(points[..., 0]))))
     return ground + kerbs
 

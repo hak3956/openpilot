@@ -447,7 +447,15 @@ class Screen:
         try:
             view = self.map.view(now)
             _, left, right = M.road_lines(state)
-            return shown.view(self.map.junctions, view, self.marks, left, right, dt)
+            out = shown.view(self.map.junctions, view, self.marks, left, right, dt)
+            roads = getattr(cr, "EV6_ROADS", None)           # v62: where the camera has them, as far as it knows
+            if roads is None:
+                return out
+            roads.ask(self.map.junctions, view)
+            own, share = roads.junctions()
+            for one in out:
+                one.shade *= 1.0 - share
+            return [one for one in out if one.shade > 0.0] + own
         except Exception as exc:                              # the rest goes on without them
             if os.environ.get("EV6_MODE3_STRICT"):
                 raise
